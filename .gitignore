@@ -1,0 +1,12 @@
+# Everything private (keys, credentials, settings, logs) lives in .local/
+.local/
+
+# Safety nets for credentials that might be dropped elsewhere
+*.pem
+*.key
+config
+settings.ini
+*.log
+
+.venv/
+__pycache__/
