@@ -68,7 +68,7 @@ class SettingsTests(unittest.TestCase):
     def test_load_from_file(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "settings.ini"
-            path.write_text(f"[settings]\nocpus = 1\nmemory_in_gbs = 6  # six\nssh_public_key = {PUB}\n")
+            path.write_text(f"[settings]\n# a full-line comment\nocpus = 1\nmemory_in_gbs = 6\nssh_public_key = {PUB}\n")
             s = hunter.load_settings(path)
             self.assertEqual((s.ocpus, s.memory_in_gbs), (1, 6))
 
@@ -78,6 +78,13 @@ class SettingsTests(unittest.TestCase):
             path.write_text(f"[settings]\nocpus = two\nssh_public_key = {PUB}\n")
             with self.assertRaises(hunter.Fatal):
                 hunter.load_settings(path)
+
+    def test_load_preserves_hash_in_key_comment(self):
+        key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample user@host#1"
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "settings.ini"
+            path.write_text(f"[settings]\n# a full-line comment is still ignored\nssh_public_key = {key}\n")
+            self.assertEqual(hunter.load_settings(path).ssh_key_text, key)
 
 
 class HuntTests(Quiet):
@@ -135,7 +142,8 @@ class PrepareTests(Quiet):
         cloud = make_cloud()
         cloud.identity.list_region_subscriptions.return_value = NS(data=[NS(region_name="ap-mumbai-1", is_home_region=True)])
         cloud.identity.list_availability_domains.return_value = NS(data=[NS(name="AD-1")])
-        subnet = NS(lifecycle_state="AVAILABLE", prohibit_public_ip_on_vnic=False, availability_domain=None, id="sn", display_name="public")
+        subnet = NS(lifecycle_state="AVAILABLE", prohibit_public_ip_on_vnic=False, availability_domain=None, id="sn", display_name="public", route_table_id="rt")
+        cloud.network.get_route_table.return_value = NS(data=NS(route_rules=[NS(destination="0.0.0.0/0", network_entity_id="ocid1.internetgateway.oc1..a")]))
         cloud.compute.list_shapes.return_value = NS(data=[NS(shape=hunter.SHAPE)])
         cloud.compute.list_images.return_value = NS(data=[NS(id="img", display_name="Ubuntu 24.04 aarch64")])
         lists = {
@@ -189,6 +197,25 @@ class PrepareTests(Quiet):
         micro = NS(shape="VM.Standard.E2.1.Micro", lifecycle_state="RUNNING", display_name="a1-free", shape_config=None)
         with self.assertRaises(hunter.Fatal):
             self._cloud(instances=[micro]).prepare()
+
+    def test_warns_but_proceeds_when_no_internet_route(self):
+        cloud = self._cloud()
+        cloud.network.get_route_table.return_value = NS(data=NS(route_rules=[NS(destination="10.0.0.0/16", network_entity_id="ocid1.localpeeringgateway.oc1..a")]))
+        with self.assertLogs("hunter", level="WARNING") as logs:
+            self.assertIsNone(cloud.prepare())
+        self.assertTrue(any("no route to the internet" in m for m in logs.output))
+
+    def test_prefers_subnet_that_reaches_internet(self):
+        cloud = make_cloud()
+        no_igw = NS(lifecycle_state="AVAILABLE", prohibit_public_ip_on_vnic=False, availability_domain=None, id="bad", display_name="no-igw", route_table_id="rt-bad")
+        with_igw = NS(lifecycle_state="AVAILABLE", prohibit_public_ip_on_vnic=False, availability_domain=None, id="good", display_name="igw", route_table_id="rt-good")
+        tables = {
+            "rt-bad": NS(data=NS(route_rules=[])),
+            "rt-good": NS(data=NS(route_rules=[NS(destination="0.0.0.0/0", network_entity_id="ocid1.internetgateway.oc1..a")])),
+        }
+        cloud.network.get_route_table.side_effect = lambda rt_id: tables[rt_id]
+        with mock.patch("oci.pagination.list_call_get_all_results", return_value=NS(data=[no_igw, with_igw])):
+            self.assertEqual(cloud._pick_subnet().id, "good")
 
 
 class CredentialTests(unittest.TestCase):

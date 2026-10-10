@@ -134,7 +134,9 @@ def load_settings(path=SETTINGS_FILE):
 
     if not Path(path).is_file():
         raise Fatal("No settings yet. Run: python3 hunter.py setup")
-    parser = configparser.ConfigParser(interpolation=None, inline_comment_prefixes=("#",))
+    # Full-line '#' comments are honoured (configparser default); inline stripping is OFF on
+    # purpose so a '#' inside an SSH key's comment field is never truncated away.
+    parser = configparser.ConfigParser(interpolation=None)
     parser.read(path, encoding="utf-8")
     if "settings" not in parser:
         raise Fatal(f"{path} has no [settings] section. Run: python3 hunter.py setup")
@@ -352,15 +354,36 @@ class Cloud:
     def _pick_subnet(self):
         s = self.s
         if s.subnet_id != "auto":
-            return self.network.get_subnet(s.subnet_id).data
-        subnets = self._all(self.network.list_subnets, compartment_id=self.compartment)
-        public = [x for x in subnets if x.lifecycle_state == "AVAILABLE" and not x.prohibit_public_ip_on_vnic]
-        if not public:
-            raise Fatal(
-                "No public network found. In the console create a VCN with a public subnet "
-                "(Networking > Virtual cloud networks > Start VCN Wizard > 'Create VCN with Internet Connectivity')."
+            subnet = self.network.get_subnet(s.subnet_id).data
+        else:
+            subnets = self._all(self.network.list_subnets, compartment_id=self.compartment)
+            public = [x for x in subnets if x.lifecycle_state == "AVAILABLE" and not x.prohibit_public_ip_on_vnic]
+            if not public:
+                raise Fatal(
+                    "No public network found. In the console create a VCN with a public subnet "
+                    "(Networking > Virtual cloud networks > Start VCN Wizard > 'Create VCN with Internet Connectivity')."
+                )
+            # Favour a subnet that can actually reach the internet, so the server is reachable.
+            public.sort(key=lambda x: 0 if self._reaches_internet(x) else 1)
+            subnet = public[0]
+        if not self._reaches_internet(subnet):
+            log.warning(
+                "The chosen network has no route to the internet (no 0.0.0.0/0 via an internet gateway). "
+                "The server may be created but unreachable by SSH. Add an internet gateway route, or set subnet_id."
             )
-        return public[0]
+        return subnet
+
+    def _reaches_internet(self, subnet):
+        """Best effort: True unless we can clearly see the subnet has no internet-gateway route."""
+        try:
+            table = self.network.get_route_table(subnet.route_table_id).data
+            for rule in table.route_rules:
+                target = (rule.network_entity_id or "").lower()
+                if rule.destination in ("0.0.0.0/0", "::/0") and "internetgateway" in target:
+                    return True
+            return False
+        except Exception:  # cannot tell (permissions, odd setup): do not cry wolf
+            return True
 
     def _pick_ads(self, all_ads):
         wanted = [a.strip() for a in self.s.availability_domains.split(",") if a.strip()]
@@ -552,7 +575,8 @@ def cmd_status(args):
     if existing:
         ip = cloud.public_ip(existing.id, tries=1)
         print(f"Server '{existing.display_name}': {existing.lifecycle_state}, IP {ip or 'not assigned yet'}")
-        print(f"Log in with: ssh {login_user(settings.os)}@{ip}" if ip else "")
+        if ip:
+            print(f"Log in with: ssh {login_user(settings.os)}@{ip}")
     else:
         print(f"No server called '{settings.display_name}' yet; the hunter is still working on it (or not running).")
     if LOG_FILE.is_file():
