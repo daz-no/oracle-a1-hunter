@@ -5,6 +5,10 @@
 *.pem
 *.key
 config
+oci_config
+oci_config-*
+oci_config.pending
+a1_ssh_key
 settings.ini
 *.log
 

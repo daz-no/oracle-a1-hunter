@@ -1,101 +1,60 @@
 # A1 Hunter
 
-Get Oracle Cloud's best free server, the **Always Free Arm VM (VM.Standard.A1.Flex)**, without refreshing the console for days.
+A1 Hunter tries to create an Oracle Cloud Always Free Arm VM (`VM.Standard.A1.Flex`) in your tenancy's home region. It waits when Oracle reports a capacity shortage and exits once the VM is running with a public IPv4 address.
 
-Oracle's free Arm servers are usually "out of capacity". A1 Hunter keeps asking Oracle, politely and around the clock, until a slot opens, then creates the server for you and tells you how to log in. It is meant to run on a small always-on machine; Oracle's own free **VM.Standard.E2.1.Micro** server is perfect for that.
+## Install
 
-## What you get
-
-Oracle's current Always Free Arm allowance is **2 OCPU, 12 GB RAM** in total (it used to be 4 / 24; Oracle lowered it in June 2026), plus up to 200 GB of disk shared by all your servers. A1 Hunter checks all of this for you and refuses settings Oracle would reject.
-
-## Quick start (about 5 minutes of your time)
-
-You need an Oracle Cloud account (free tier) and any always-on Linux machine. The free Micro server is ideal. Create one in the console if you don't have one, choosing Ubuntu.
-
-1. **Log in to that machine** with SSH, then run:
-
-   ```bash
-   git clone https://github.com/daz-no/oracle.git a1-hunter
-   cd a1-hunter
-   ./install.sh
-   ```
-
-2. **Answer the questions.** The installer walks you through them: where to copy two IDs from the Oracle console, and one click to add a key. Most questions have a good default, so you can press Enter.
-
-3. **That's it.** The hunter now runs in the background, survives reboots, and stops by itself once your server exists. You will see the `ssh` command in the log, and on Telegram if you enabled it.
-
-Check progress any time:
+Use an always-on Ubuntu or Debian host with Python 3.10 or newer, Bash, and systemd. An existing Ubuntu OCI Micro VM can run the hunter. Its boot disk counts toward the tenancy's storage allowance.
 
 ```bash
-.venv/bin/python hunter.py status     # is the server there yet? plus the last log lines
-tail -f .local/hunter.log             # live log
+git clone https://github.com/daz-no/oracle.git a1-hunter
+cd a1-hunter
+./install.sh
 ```
 
-When it is done, `.local/RESULT.txt` contains the login command, for example `ssh ubuntu@203.0.113.7`.
+Run the installer as your normal SSH user. It creates a virtual environment, guides you through OCI setup, and uses `sudo` when it needs to install the systemd service. At the SSH prompt, paste a **public** key from the computer you plan to log in from. If you choose to generate a key instead, the wizard shows where it is saved. Use that private key with `ssh -i` from the installation host, or transfer it securely to the computer you will use to log in.
 
-## Commands
+Use `./install.sh --check-only` to configure and verify the account before starting the service. The check requires a user that can read tenancy-wide instance and volume usage and inspect the chosen image and network. If the check reports no usable subnet, open **Networking → Virtual cloud networks → Start VCN Wizard → Create VCN with Internet Connectivity** in the OCI Console. Use a public IPv4 subnet with an internet-gateway route and allow inbound TCP 22 from your SSH client's IPv4 CIDR. Rerun the installer after configuring the subnet.
+
+## Check progress and connect
+
+```bash
+.venv/bin/python hunter.py status
+sudo systemctl status oci-hunter
+sudo journalctl -u oci-hunter -f
+```
+
+When OCI reports a running VM with a public IP, the SSH instructions and instance OCID appear in `.local/RESULT.txt`. Verify the SSH host fingerprint through a trusted OCI channel when connecting for the first time. A successful systemd run exits after the VM is ready, so the service can show `inactive (dead)` alongside a ready instance. If OCI has no free capacity, the enabled service keeps trying.
 
 | Command | What it does |
-|---|---|
-| `python3 hunter.py setup` | Guided setup. Safe to run again. |
-| `python3 hunter.py check` | Verifies your credentials, quota, storage, network and image. **Launches nothing.** |
-| `python3 hunter.py run` | Hunts until the server exists. This is what the background service runs. |
-| `python3 hunter.py status` | Shows the server (if any) and the latest log lines. |
-| `./install.sh uninstall` | Removes the background service (your settings stay). |
+| --- | --- |
+| `.venv/bin/python hunter.py check` | Runs read-only OCI checks |
+| `.venv/bin/python hunter.py setup` | Runs guided setup again |
+| `.venv/bin/python hunter.py run` | Runs in the foreground on a host without systemd |
+| `sudo systemctl stop oci-hunter` | Pauses the background hunt |
+| `sudo systemctl restart oci-hunter` | Resumes the hunt or picks up edited settings |
+| `./install.sh uninstall` | Removes the service and keeps local settings, keys, and state |
 
-Inside `./install.sh`, use `.venv/bin/python hunter.py ...` instead of `python3 hunter.py ...`.
+Stop the background service before running the wizard again or starting a foreground hunt.
 
-## Why it is safe to leave running
+## Settings and recovery
 
-- **It cannot create two servers.** Only one hunter runs at a time, and the SDK's hidden retries are turned off. After a timeout it looks for the server it may have just created before trying again.
-- **It checks before it tries.** Quota, free disk (your Micro's disk counts), home region and name clashes are verified up front, in plain English.
-- **It tells apart "try again" from "give up".** Out of capacity, rate limits and network blips are retried (with backoff). Wrong credentials or a size Oracle won't allow stop it with a message saying what to fix. It never spins forever on an error that can't succeed.
-- **It survives reboots and crashes.** It runs as a systemd service and restarts itself after a crash. After it succeeds, a restart just notices the server exists and exits.
-- **It is gentle on Oracle.** One attempt about every 30 seconds, backing off when rate limited.
+`setup` writes `.local/settings.ini`. The defaults are 2 OCPUs, 12 GB of memory, a 100 GB boot disk, Ubuntu 24.04, and about 30 seconds between launch attempts. OCI documents 2 OCPUs, 12 GB of memory and 200 GB of combined boot and block storage under the Always Free allowance. An explicitly sized boot disk must be at least 50 GB, and some images need more. Optional Telegram notifications use the bot token and chat ID you enter during setup. [OCI Always Free resources](https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier_topic-Always_Free_Resources.htm)
 
-## Settings
+`compartment_id`, `availability_domains`, `image_id`, and `subnet_id` default to `auto`. Automatic image selection uses compatible Ubuntu or Oracle Linux platform images. Set `subnet_id` explicitly to use a public subnet in another compartment or to select one that allows SSH from your computer.
 
-`setup` writes `.local/settings.ini`. You rarely need to touch it:
-
-| Setting | Default | Meaning |
-|---|---|---|
-| `display_name` | `a1-free` | Name of the server |
-| `ocpus` / `memory_in_gbs` | `2` / `12` | Size (the free maximum) |
-| `boot_volume_gb` | `100` | Disk size; must fit in the free 200 GB minus your other servers |
-| `os` / `os_version` | `Canonical Ubuntu` / `24.04` | Operating system image; falls back to the newest if missing |
-| `ssh_public_key` | (from setup) | The key text, or a path to a `.pub` file |
-| `retry_seconds` | `30` | Time between attempts (minimum 10) |
-| `telegram_bot_token`, `telegram_chat_id` | empty | Optional notifications: start, every 6 hours, and success |
-
-The `compartment_id`, `availability_domains`, `image_id` and `subnet_id` settings stay at `auto`.
-
-After editing, restart with `sudo systemctl restart oci-hunter`.
-
-## Troubleshooting
-
-Run `python3 hunter.py check` first. It names the problem and the fix.
-
-| You see | What it means |
-|---|---|
-| `Oracle does not accept your API key` | The key from setup isn't added to your Oracle user yet (Profile > User settings > API keys), or was pasted incompletely. Run `setup` again. |
-| `Your region is X but your HOME region is Y` | Free servers only work in your home region. Fix `region=` in `.local/oci_config`. |
-| `boot_volume_gb is 100 but only N GB ... left` | Your other servers use the rest of the free 200 GB. Lower `boot_volume_gb`. |
-| `No public network found` | Create a VCN with internet connectivity (console: Networking > Start VCN Wizard). Creating a server in the console once also does this. |
-| `Out of host capacity` in the log | Normal! Oracle has no free slot right now. It keeps trying. This can take hours or days in busy regions. |
-| `STOPPED` and the service isn't running | Read the message above it; it needs something from you. Fix it, then `sudo systemctl restart oci-hunter`. |
-
-## Good to know
-
-- **Idle servers can be reclaimed.** Oracle may reclaim an Always Free instance if CPU, network and memory (Arm) all stay below 20% for 7 days. Put the server to real use.
-- **Create servers in your home region only.**
-- **Never share or commit `.local/`.** It holds your API key. It is git-ignored, and `*.pem`, `config` and `settings.ini` are ignored as well.
-- Source of the limits: [Oracle's Always Free resources page](https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier_topic-Always_Free_Resources.htm).
+- Use one checkout and one hunter per tenancy, compartment, and VM name. A local lock serializes launches from that checkout. OCI retry tokens allow the hunter to resend the same request after a timeout without starting a second launch.
+- Keep `.local/launch-state.json` through updates or reboots. It records a pending request or the instance OCID. If the token expires or a tracked VM goes missing, stop the service and reconcile the target name, tag, and OCID in the OCI Console. Only after confirming the previous request is resolved should you archive `launch-state.json` and `RESULT.txt`, edit the settings if needed, and restart.
+- For API key errors, confirm the key under **OCI Profile → User settings → API keys** or rerun setup to generate a fresh one. Keep `.local/` out of Git. If you used the legacy bot, revoke its exposed OCI API key and start from a fresh clone after the history cleanup. Copy over only current, verified local settings and keys.
+- If OCI reports a stopped instance, restart that instance in the console if you still want to use it. If a running VM has a public IP and SSH fails, verify the subnet rules permit your client, and use the private key corresponding to the public key you entered during setup.
 
 ## Development
 
 ```bash
-pip install -r requirements.txt
-python -m unittest discover -s tests
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m unittest discover -s tests
+bash -n install.sh
 ```
 
-The tests use a fake Oracle client, so they need no account.
+The unit tests use mocked OCI responses and temporary local files.
