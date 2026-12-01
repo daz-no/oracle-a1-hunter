@@ -11,7 +11,7 @@ import oci  # noqa: E402
 
 import hunter  # noqa: E402
 
-PUB = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample test"
+PUB = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDtqJ7zOtqQtYqOo0CpvDXNlMhV3HeJDpjrASKGLWdop test"
 
 
 def svc_error(status, code, message):
@@ -80,11 +80,23 @@ class SettingsTests(unittest.TestCase):
                 hunter.load_settings(path)
 
     def test_load_preserves_hash_in_key_comment(self):
-        key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample user@host#1"
+        key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDtqJ7zOtqQtYqOo0CpvDXNlMhV3HeJDpjrASKGLWdop user@host#1"
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "settings.ini"
             path.write_text(f"[settings]\n# a full-line comment is still ignored\nssh_public_key = {key}\n")
             self.assertEqual(hunter.load_settings(path).ssh_key_text, key)
+
+    def test_bad_ini_does_not_echo_configuration_contents(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "settings.ini"
+            path.write_text("[settings]\nsecret-with-no-equals\n")
+            with self.assertRaisesRegex(hunter.Fatal, "INI syntax") as caught:
+                hunter.load_settings(path)
+            self.assertNotIn("secret-with-no-equals", str(caught.exception))
+
+    def test_explicit_boot_volume_requires_at_least_50_gb(self):
+        with self.assertRaisesRegex(hunter.Fatal, "between 50 and 200"):
+            hunter.Settings(ssh_public_key=PUB, boot_volume_gb=49).validate()
 
 
 class HuntTests(Quiet):
@@ -138,22 +150,38 @@ class HuntTests(Quiet):
 
 
 class PrepareTests(Quiet):
-    def _cloud(self, instances=(), volumes=(), boot_volumes=()):
+    def _cloud(self, instances=(), volumes=(), boot_volumes=(), child_volumes=()):
         cloud = make_cloud()
         cloud.identity.list_region_subscriptions.return_value = NS(data=[NS(region_name="ap-mumbai-1", is_home_region=True)])
         cloud.identity.list_availability_domains.return_value = NS(data=[NS(name="AD-1")])
-        subnet = NS(lifecycle_state="AVAILABLE", prohibit_public_ip_on_vnic=False, availability_domain=None, id="sn", display_name="public", route_table_id="rt")
-        cloud.network.get_route_table.return_value = NS(data=NS(route_rules=[NS(destination="0.0.0.0/0", network_entity_id="ocid1.internetgateway.oc1..a")]))
-        cloud.compute.list_shapes.return_value = NS(data=[NS(shape=hunter.SHAPE)])
-        cloud.compute.list_images.return_value = NS(data=[NS(id="img", display_name="Ubuntu 24.04 aarch64")])
+        subnet = NS(lifecycle_state="AVAILABLE", prohibit_public_ip_on_vnic=False, availability_domain=None,
+                    id="sn", display_name="public", route_table_id="rt", cidr_block="10.0.0.0/24", security_list_ids=["sl"])
+        cloud.network.get_route_table.return_value = NS(data=NS(route_rules=[
+            NS(destination="0.0.0.0/0", network_entity_id="ocid1.internetgateway.oc1..a"),
+        ]))
+        cloud.network.get_internet_gateway.return_value = NS(data=NS(is_enabled=True, lifecycle_state="AVAILABLE"))
+        cloud.network.get_security_list.return_value = NS(data=NS(ingress_security_rules=[
+            NS(source="203.0.113.0/24", source_type="CIDR_BLOCK", protocol="6",
+               tcp_options=NS(destination_port_range=NS(min=22, max=22))),
+        ]))
+        image = NS(id="img", display_name="Ubuntu 24.04 aarch64", size_in_mbs=47694, lifecycle_state="AVAILABLE",
+                   compartment_id=None, listing_type="NONE", operating_system="Canonical Ubuntu")
         lists = {
+            cloud.identity.list_compartments: [NS(id="child")] if child_volumes else [],
             cloud.compute.list_instances: list(instances),
             cloud.blockstorage.list_volumes: list(volumes),
             cloud.blockstorage.list_boot_volumes: list(boot_volumes),
             cloud.network.list_subnets: [subnet],
+            cloud.compute.list_shapes: [NS(shape=hunter.SHAPE)],
+            cloud.compute.list_images: [image],
+            cloud.compute.list_image_shape_compatibility_entries: [],
         }
+        cloud.compute.get_image.return_value = NS(data=image)
+        cloud.network.get_subnet.return_value = NS(data=subnet)
 
         def fake_all(call, **kw):
+            if kw.get("compartment_id") == "child":
+                return NS(data=list(child_volumes) if call == cloud.blockstorage.list_boot_volumes else [])
             data = lists[call]
             if call == cloud.compute.list_instances and "display_name" in kw:
                 data = [i for i in data if i.display_name == kw["display_name"]]
@@ -198,27 +226,106 @@ class PrepareTests(Quiet):
         with self.assertRaises(hunter.Fatal):
             self._cloud(instances=[micro]).prepare()
 
-    def test_warns_but_proceeds_when_no_internet_route(self):
+    def test_rejects_subnet_without_internet_route(self):
         cloud = self._cloud()
-        cloud.network.get_route_table.return_value = NS(data=NS(route_rules=[NS(destination="10.0.0.0/16", network_entity_id="ocid1.localpeeringgateway.oc1..a")]))
-        with self.assertLogs("hunter", level="WARNING") as logs:
-            self.assertIsNone(cloud.prepare())
-        self.assertTrue(any("no route to the internet" in m for m in logs.output))
+        cloud.network.get_route_table.return_value = NS(data=NS(route_rules=[]))
+        with self.assertRaisesRegex(hunter.Fatal, "No usable public subnet"):
+            cloud.prepare()
+
+    def test_rejects_subnet_without_ssh_ingress(self):
+        cloud = self._cloud()
+        cloud.network.get_security_list.return_value = NS(data=NS(ingress_security_rules=[]))
+        with self.assertRaisesRegex(hunter.Fatal, "TCP 22"):
+            cloud.prepare()
+
+    def test_counts_disk_in_a_child_compartment(self):
+        cloud = self._cloud(child_volumes=[NS(size_in_gbs=160, lifecycle_state="AVAILABLE")])
+        with self.assertRaisesRegex(hunter.Fatal, "only 40 GB.*at least 50 GB"):
+            cloud.prepare()
+
+    def test_rejects_unknown_availability_domain(self):
+        cloud = self._cloud()
+        cloud.s.availability_domains = "AD-2"
+        with self.assertRaisesRegex(hunter.Fatal, "Unknown availability domain"):
+            cloud.prepare()
+
+    def test_rejects_ad_specific_subnet_outside_configured_domain(self):
+        cloud = self._cloud()
+        cloud.s.subnet_id = "sn"
+        cloud.network.get_subnet.return_value.data.availability_domain = "AD-2"
+        with self.assertRaisesRegex(hunter.Fatal, "selected availability domains"):
+            cloud.prepare()
+
+    def test_rejects_explicit_image_without_a1_compatibility(self):
+        cloud = self._cloud()
+        cloud.s.image_id = "img"
+        with self.assertRaisesRegex(hunter.Fatal, "incompatible"):
+            cloud.prepare()
+
+    def test_respects_image_disk_minimum(self):
+        cloud = self._cloud()
+        cloud.compute.get_image.return_value.data.size_in_mbs = 100 * 1024 + 1
+        with self.assertRaisesRegex(hunter.Fatal, "at least 101 GB"):
+            cloud.prepare()
+
+    def test_stops_when_tenancy_usage_cannot_be_read(self):
+        cloud = self._cloud()
+        with mock.patch.object(cloud, "_all", side_effect=svc_error(404, "NotAuthorizedOrNotFound", "denied")):
+            with self.assertRaisesRegex(hunter.Fatal, "Cannot verify tenancy-wide usage"):
+                cloud.usage()
 
     def test_prefers_subnet_that_reaches_internet(self):
-        cloud = make_cloud()
-        no_igw = NS(lifecycle_state="AVAILABLE", prohibit_public_ip_on_vnic=False, availability_domain=None, id="bad", display_name="no-igw", route_table_id="rt-bad")
-        with_igw = NS(lifecycle_state="AVAILABLE", prohibit_public_ip_on_vnic=False, availability_domain=None, id="good", display_name="igw", route_table_id="rt-good")
-        tables = {
-            "rt-bad": NS(data=NS(route_rules=[])),
-            "rt-good": NS(data=NS(route_rules=[NS(destination="0.0.0.0/0", network_entity_id="ocid1.internetgateway.oc1..a")])),
-        }
-        cloud.network.get_route_table.side_effect = lambda rt_id: tables[rt_id]
+        cloud = self._cloud()
+        with_igw = cloud.network.get_subnet.return_value.data
+        no_igw = NS(**vars(with_igw))
+        no_igw.route_table_id = "rt-bad"
+        good_table = cloud.network.get_route_table.return_value
+
+        def route_table(table_id):
+            return good_table if table_id == "rt" else NS(data=NS(route_rules=[]))
+
+        cloud.network.get_route_table.side_effect = route_table
         with mock.patch("oci.pagination.list_call_get_all_results", return_value=NS(data=[no_igw, with_igw])):
-            self.assertEqual(cloud._pick_subnet().id, "good")
+            self.assertIs(cloud._pick_subnet(["AD-1"]), with_igw)
 
 
 class CredentialTests(unittest.TestCase):
+    def test_failed_setup_keeps_existing_settings(self):
+        with tempfile.TemporaryDirectory() as d:
+            directory = Path(d)
+            path = directory / "settings.ini"
+            original = hunter.ini_bytes("settings", {"ssh_public_key": PUB})
+            path.write_bytes(original)
+            cloud = mock.Mock()
+            cloud.prepare.side_effect = hunter.Fatal("Access denied")
+            with (
+                mock.patch.object(hunter, "SETTINGS_FILE", path),
+                mock.patch.object(hunter, "LOCAL", directory),
+                mock.patch.object(hunter.sys.stdin, "isatty", return_value=True),
+                mock.patch.object(hunter, "setup_credentials", return_value=directory / "oci_config.pending"),
+                mock.patch.object(hunter, "ask", return_value="a1-free"),
+                mock.patch.object(hunter, "ask_yes", side_effect=[True, True, False]),
+                mock.patch.object(hunter.Cloud, "connect", return_value=cloud),
+                mock.patch("builtins.print"),
+            ):
+                with self.assertRaisesRegex(hunter.Fatal, "Access denied"):
+                    hunter.cmd_setup(None)
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_generated_ssh_key_is_reused_after_interruption(self):
+        with tempfile.TemporaryDirectory() as d:
+            path, original = hunter.make_ssh_key(Path(d))
+            path.with_suffix(".pub").unlink()
+            self.assertEqual(hunter.make_ssh_key(Path(d)), (path, original))
+            self.assertEqual(path.with_suffix(".pub").read_text().strip(), original)
+
+    def test_notification_error_cannot_log_bot_token(self):
+        settings = hunter.Settings(telegram_bot_token="secret", telegram_chat_id="1")
+        with mock.patch("urllib.request.urlopen", side_effect=ValueError("URL includes secret")):
+            with self.assertLogs("hunter", level="WARNING") as logs:
+                hunter.Notifier(settings).send("hello")
+        self.assertNotIn("secret", str(logs.output))
+
     def test_relative_key_file_resolves_next_to_config(self):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)

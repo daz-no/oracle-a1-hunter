@@ -10,22 +10,31 @@ Exit codes: 0 = done / nothing to do, 1 = unexpected error (safe to retry),
 2 = a problem only you can fix (the message says what).
 """
 import argparse
+import configparser
 import dataclasses
+import getpass
 import hashlib
+import io
+import ipaddress
 import json
 import logging
 import logging.handlers
+import math
 import os
 import random
 import re
 import sys
+import tempfile
 import time
 import urllib.request
+import uuid
 from pathlib import Path
 
 try:
     import oci
     import requests
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.exceptions import UnsupportedAlgorithm
 except ImportError:
     sys.exit("Missing dependencies. Run ./install.sh (or: pip install -r requirements.txt).")
 
@@ -41,7 +50,7 @@ SHAPE = "VM.Standard.A1.Flex"
 FREE_OCPUS = 2
 FREE_MEMORY_GB = 12
 FREE_STORAGE_GB = 200  # boot + block volumes combined
-MIN_BOOT_GB = 47
+MIN_BOOT_GB = 50
 DEAD_STATES = ("TERMINATING", "TERMINATED")
 HEARTBEAT_SECONDS = 6 * 3600
 MAX_WAIT_SECONDS = 300
@@ -64,6 +73,38 @@ class Fatal(Exception):
     """A problem retrying cannot fix. The message tells the user what to do."""
 
 
+def write_private(path, data):
+    """Replace a local file atomically after flushing the new contents to disk."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as output:
+            output.write(data)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, path)
+        if os.name == "posix":
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def public_key(value):
+    if "\n" in value or "\r" in value:
+        raise ValueError("Expected a single public-key line")
+    serialization.load_ssh_public_key(value.encode())
+    return value
+
+
+def validate_image_os(name):
+    if not name or not ("ubuntu" in name.lower() or name.lower().startswith("oracle linux")):
+        raise Fatal("Choose an Ubuntu or Oracle Linux image so the hunter can report the correct SSH login.")
+
+
 # --------------------------------------------------------------------------- settings
 
 
@@ -82,7 +123,7 @@ class Settings:
     availability_domains: str = "auto"
     image_id: str = "auto"
     subnet_id: str = "auto"
-    telegram_bot_token: str = ""
+    telegram_bot_token: str = dataclasses.field(default="", repr=False)
     telegram_chat_id: str = ""
 
     ssh_key_text: str = dataclasses.field(default="", repr=False)  # resolved by validate()
@@ -102,6 +143,8 @@ class Settings:
             problems.append(f"boot_volume_gb must be between {MIN_BOOT_GB} and {FREE_STORAGE_GB}.")
         if self.retry_seconds < 10:
             problems.append("retry_seconds must be at least 10 (faster just gets you rate-limited).")
+        if bool(self.telegram_bot_token) != bool(self.telegram_chat_id):
+            problems.append("Provide both Telegram settings or leave both empty.")
         self.ssh_key_text = self._read_ssh_key(problems)
         if problems:
             raise Fatal("Fix these in .local/settings.ini (or run 'python3 hunter.py setup'):\n  - " + "\n  - ".join(problems))
@@ -112,16 +155,13 @@ class Settings:
         if not value:
             problems.append("ssh_public_key is empty. It is how you will log in to the server.")
             return ""
-        if not value.startswith(("ssh-", "ecdsa-", "sk-")):
-            path = resolve_path(value)
-            if not path.is_file():
-                problems.append(f"ssh_public_key is neither a public key nor an existing file: {value}")
-                return ""
-            value = path.read_text().strip()
-        if "PRIVATE KEY" in value or "\n" in value or not value.startswith(("ssh-", "ecdsa-", "sk-")):
-            problems.append("ssh_public_key must be the single-line PUBLIC key (the id_*.pub file), never the private key.")
+        try:
+            if not value.startswith(("ssh-", "ecdsa-", "sk-")):
+                value = resolve_path(value).read_text(encoding="utf-8").strip()
+            return public_key(value)
+        except (OSError, ValueError, UnsupportedAlgorithm):
+            problems.append("ssh_public_key must be a valid OpenSSH public key line or a readable .pub file.")
             return ""
-        return value
 
 
 def resolve_path(value):
@@ -129,15 +169,18 @@ def resolve_path(value):
     return path if path.is_absolute() else ROOT / path
 
 
-def load_settings(path=SETTINGS_FILE):
-    import configparser
-
-    if not Path(path).is_file():
-        raise Fatal("No settings yet. Run: python3 hunter.py setup")
+def load_settings(path=None):
+    path = Path(path) if path is not None else SETTINGS_FILE
     # Full-line '#' comments are honoured (configparser default); inline stripping is OFF on
     # purpose so a '#' inside an SSH key's comment field is never truncated away.
     parser = configparser.ConfigParser(interpolation=None)
-    parser.read(path, encoding="utf-8")
+    try:
+        with path.open(encoding="utf-8-sig") as source:
+            parser.read_file(source)
+    except FileNotFoundError:
+        raise Fatal("No settings yet. Run: python3 hunter.py setup") from None
+    except (configparser.Error, OSError, UnicodeError):
+        raise Fatal(f"Cannot read {path}. Check its INI syntax and file permissions.") from None
     if "settings" not in parser:
         raise Fatal(f"{path} has no [settings] section. Run: python3 hunter.py setup")
     values, problems = {}, []
@@ -162,9 +205,9 @@ def classify(e):
     message = (e.message or "").lower()
     if e.status == 429:
         return "rate"
-    if "capacity" in message:
+    if e.code == "OutOfHostCapacity" or re.search(r"\bout of (?:host )?capacity\b", message):
         return "capacity"
-    if e.code == "LimitExceeded" or e.status in (400, 401, 403, 404):
+    if e.code in ("LimitExceeded", "QuotaExceeded") or e.status in (400, 401, 403, 404):
         return "fatal"
     return "transient"  # 5xx, 409 and anything unfamiliar: just try again
 
@@ -172,7 +215,7 @@ def classify(e):
 def explain(e):
     """Turn an OCI error into something a person can act on."""
     detail = f"{e.status} {e.code}: {e.message}"
-    if e.code == "LimitExceeded":
+    if e.code in ("LimitExceeded", "QuotaExceeded"):
         return (
             f"Oracle says this account cannot have a server this big ({detail}). "
             f"Always Free allows {FREE_OCPUS} OCPU / {FREE_MEMORY_GB} GB of Arm in total; "
@@ -208,8 +251,8 @@ class Notifier:
                 headers={"Content-Type": "application/json"},
             )
             urllib.request.urlopen(request, timeout=15).close()
-        except Exception as e:  # a failed notification must never stop the hunt
-            log.warning(f"(Telegram notification failed: {e})")
+        except Exception as e:  # The exception can contain the URL and bot token.
+            log.warning("Telegram notification failed (%s).", type(e).__name__)
 
 
 # --------------------------------------------------------------------------- Oracle Cloud
@@ -219,15 +262,14 @@ def load_oci_config(settings):
     path = resolve_path(settings.oci_config_file)
     if not path.is_file():
         raise Fatal(f"OCI credentials file not found: {path}. Run: python3 hunter.py setup")
-    import configparser
-
     # Parsed by hand: the SDK's from_file() would look for a relative key_file in the current folder.
     parser = configparser.ConfigParser(interpolation=None)
     try:
-        parser.read(path, encoding="utf-8")
+        with path.open(encoding="utf-8-sig") as source:
+            parser.read_file(source)
         config = dict(parser["DEFAULT"])
-    except (configparser.Error, KeyError, OSError) as e:
-        raise Fatal(f"Cannot read {path}: {e}. Run: python3 hunter.py setup")
+    except (configparser.Error, KeyError, OSError, UnicodeError):
+        raise Fatal(f"Cannot read {path}. Check its INI syntax and file permissions.") from None
     key_file = Path(os.path.expanduser(config.get("key_file", "")))
     if not key_file.is_absolute():  # relative paths are relative to the config file
         key_file = path.parent / key_file
@@ -236,8 +278,8 @@ def load_oci_config(settings):
         raise Fatal(f"API private key not found: {key_file}. Run: python3 hunter.py setup")
     try:
         oci.config.validate_config(config)
-    except oci.exceptions.InvalidConfig as e:
-        raise Fatal(f"{path} is not valid ({e}). Run: python3 hunter.py setup")
+    except oci.exceptions.InvalidConfig:
+        raise Fatal(f"{path} is missing valid OCI credentials. Run: python3 hunter.py setup") from None
     return config
 
 
@@ -254,17 +296,17 @@ class Cloud:
     @classmethod
     def connect(cls, settings):
         config = load_oci_config(settings)
-        kw = {"timeout": (10, 60)}
-        return cls(
-            settings,
-            config["tenancy"],
-            config["user"],
-            config.get("region"),
-            oci.core.ComputeClient(config, **kw),
-            oci.core.VirtualNetworkClient(config, **kw),
-            oci.identity.IdentityClient(config, **kw),
-            oci.core.BlockstorageClient(config, **kw),
-        )
+        kw = {"timeout": (10, 30), "retry_strategy": oci.retry.NoneRetryStrategy()}
+        try:
+            return cls(
+                settings, config["tenancy"], config["user"], config["region"],
+                oci.core.ComputeClient(config, **kw),
+                oci.core.VirtualNetworkClient(config, **kw),
+                oci.identity.IdentityClient(config, **kw),
+                oci.core.BlockstorageClient(config, **kw),
+            )
+        except (oci.exceptions.InvalidPrivateKey, oci.exceptions.MissingPrivateKeyPassphrase, ValueError, OSError):
+            raise Fatal("Cannot load the OCI signing key. Check the key file, passphrase, and region.") from None
 
     def _all(self, call, **kw):
         return oci.pagination.list_call_get_all_results(call, **kw).data
@@ -291,30 +333,52 @@ class Cloud:
             raise
         subs = self.identity.list_region_subscriptions(self.tenancy).data
         home = next((r.region_name for r in subs if r.is_home_region), None)
-        if home and self.region and home != self.region:
+        if not home:
+            raise Fatal("Oracle did not report a home region for this tenancy. Check your region subscriptions.")
+        if home != self.region:
             raise Fatal(
                 f"Your region is {self.region} but your HOME region is {home}. Free servers can only be created in the "
-                f"home region: set region={home} in .local/oci_config."
+                f"home region: set region={home} in your OCI config."
             )
 
     def usage(self):
         """What the account already uses: (a1_ocpus, a1_memory_gb, storage_gb, availability_domains)."""
-        instances = self._all(self.compute.list_instances, compartment_id=self.compartment)
-        a1 = [i for i in instances if i.shape == SHAPE and i.lifecycle_state not in DEAD_STATES]
-        ocpus = sum(int(i.shape_config.ocpus) for i in a1 if i.shape_config)
-        memory = sum(int(i.shape_config.memory_in_gbs) for i in a1 if i.shape_config)
         ads = [a.name for a in self.identity.list_availability_domains(self.tenancy).data]
-        storage = sum(
-            v.size_in_gbs
-            for v in self._all(self.blockstorage.list_volumes, compartment_id=self.compartment)
-            if v.lifecycle_state not in DEAD_STATES
-        )
-        for ad in ads:
-            storage += sum(
-                v.size_in_gbs
-                for v in self._all(self.blockstorage.list_boot_volumes, availability_domain=ad, compartment_id=self.compartment)
-                if v.lifecycle_state not in DEAD_STATES
+        if not ads:
+            raise Fatal("Oracle did not report any availability domains in your home region.")
+        try:
+            compartments = self._all(
+                self.identity.list_compartments, compartment_id=self.tenancy,
+                compartment_id_in_subtree=True, access_level="ANY", lifecycle_state="ACTIVE",
             )
+            ids = dict.fromkeys([self.tenancy, self.compartment, *(c.id for c in compartments)])
+            ocpus = memory = storage = 0
+            for compartment_id in ids:
+                a1 = [
+                    i for i in self._all(self.compute.list_instances, compartment_id=compartment_id)
+                    if i.shape == SHAPE and i.lifecycle_state != "TERMINATED"
+                ]
+                if any(not i.shape_config or i.shape_config.ocpus is None or i.shape_config.memory_in_gbs is None for i in a1):
+                    raise Fatal("Oracle omitted the size of an existing A1 VM. Check your tenancy usage before retrying.")
+                ocpus += sum(i.shape_config.ocpus for i in a1)
+                memory += sum(i.shape_config.memory_in_gbs for i in a1)
+                storage += sum(
+                    v.size_in_gbs for v in self._all(self.blockstorage.list_volumes, compartment_id=compartment_id)
+                    if v.lifecycle_state != "TERMINATED"
+                )
+                for ad in ads:
+                    storage += sum(
+                        v.size_in_gbs for v in self._all(
+                            self.blockstorage.list_boot_volumes, availability_domain=ad, compartment_id=compartment_id,
+                        ) if v.lifecycle_state != "TERMINATED"
+                    )
+        except oci.exceptions.ServiceError as e:
+            if e.status in (403, 404):
+                raise Fatal(
+                    "Cannot verify tenancy-wide usage. Use an OCI user that can list compartments and inspect "
+                    "instances, boot volumes and block volumes throughout the home region."
+                ) from None
+            raise
         return ocpus, memory, storage, ads
 
     def prepare(self):
@@ -330,85 +394,105 @@ class Cloud:
 
         used_ocpus, used_mem, used_gb, ads = self.usage()
         free_gb = FREE_STORAGE_GB - used_gb
-        log.info(f"[ok] Arm allowance: {used_ocpus}/{FREE_OCPUS} OCPU and {used_mem}/{FREE_MEMORY_GB} GB in use")
-        log.info(f"[ok] Free storage: {free_gb} GB left of {FREE_STORAGE_GB} GB")
         if used_ocpus + s.ocpus > FREE_OCPUS or used_mem + s.memory_in_gbs > FREE_MEMORY_GB:
             raise Fatal(
-                f"Only {FREE_OCPUS - used_ocpus} OCPU / {FREE_MEMORY_GB - used_mem} GB of the free Arm allowance is left, "
+                f"Only {max(0, FREE_OCPUS - used_ocpus):g} OCPU / {max(0, FREE_MEMORY_GB - used_mem):g} GB of the free Arm allowance is left, "
                 f"but settings ask for {s.ocpus} / {s.memory_in_gbs}. Lower them or remove an existing Arm server."
             )
         if s.boot_volume_gb > free_gb:
+            remedy = (f"Use {MIN_BOOT_GB} to {free_gb} GB." if free_gb >= MIN_BOOT_GB else
+                      f"Free up storage until at least {MIN_BOOT_GB} GB is available.")
             raise Fatal(
-                f"boot_volume_gb is {s.boot_volume_gb} but only {free_gb} GB of free storage is left "
-                f"(your other servers use the rest). Set boot_volume_gb to {max(free_gb, MIN_BOOT_GB)} or less."
+                f"boot_volume_gb is {s.boot_volume_gb} but only {max(0, free_gb)} GB of free storage is left. {remedy}"
             )
 
-        self.subnet = self._pick_subnet()
-        self.ads = self._pick_ads(ads)
         self.image = self._pick_image()
+        minimum = max(MIN_BOOT_GB, math.ceil((self.image.size_in_mbs or 0) / 1024))
+        if s.boot_volume_gb < minimum:
+            raise Fatal(f"The selected image requires at least {minimum} GB. Adjust boot_volume_gb or choose another image.")
+        self.ads = self._pick_ads(ads)
+        self.subnet = self._pick_subnet(self.ads)
+        if self.subnet.availability_domain:
+            self.ads = [self.subnet.availability_domain]
+        log.info(f"[ok] Arm allowance: {used_ocpus:g}/{FREE_OCPUS} OCPU and {used_mem:g}/{FREE_MEMORY_GB} GB in use")
+        log.info(f"[ok] Free storage: {free_gb} GB left of {FREE_STORAGE_GB} GB")
         log.info(f"[ok] Image: {self.image.display_name}")
         log.info(f"[ok] Network: {self.subnet.display_name}")
         log.info(f"[ok] Availability domain(s): {', '.join(self.ads)}")
         return None
 
-    def _pick_subnet(self):
+    def _pick_subnet(self, ads):
         s = self.s
         if s.subnet_id != "auto":
-            subnet = self.network.get_subnet(s.subnet_id).data
+            candidates = [self.network.get_subnet(s.subnet_id).data]
         else:
-            subnets = self._all(self.network.list_subnets, compartment_id=self.compartment)
-            public = [x for x in subnets if x.lifecycle_state == "AVAILABLE" and not x.prohibit_public_ip_on_vnic]
-            if not public:
-                raise Fatal(
-                    "No public network found. In the console create a VCN with a public subnet "
-                    "(Networking > Virtual cloud networks > Start VCN Wizard > 'Create VCN with Internet Connectivity')."
-                )
-            # Favour a subnet that can actually reach the internet, so the server is reachable.
-            public.sort(key=lambda x: 0 if self._reaches_internet(x) else 1)
-            subnet = public[0]
-        if not self._reaches_internet(subnet):
-            log.warning(
-                "The chosen network has no route to the internet (no 0.0.0.0/0 via an internet gateway). "
-                "The server may be created but unreachable by SSH. Add an internet gateway route, or set subnet_id."
-            )
-        return subnet
+            candidates = self._all(self.network.list_subnets, compartment_id=self.compartment)
+        for subnet in candidates:
+            if (subnet.lifecycle_state == "AVAILABLE" and not subnet.prohibit_public_ip_on_vnic
+                    and subnet.cidr_block and subnet.availability_domain in (None, *ads)
+                    and self._has_internet_route(subnet) and self._allows_ssh(subnet)):
+                return subnet
+        raise Fatal(
+            "No usable public subnet found for the selected availability domains. In the OCI Console go to "
+            "Networking > Virtual cloud networks > Start VCN Wizard > Create VCN with Internet Connectivity. "
+            "Use a public IPv4 subnet with an enabled internet gateway, a 0.0.0.0/0 route to it, and a TCP 22 "
+            "ingress rule for your SSH client's IPv4 CIDR. Set subnet_id if it is in another compartment."
+        )
 
-    def _reaches_internet(self, subnet):
-        """Best effort: True unless we can clearly see the subnet has no internet-gateway route."""
-        try:
-            table = self.network.get_route_table(subnet.route_table_id).data
-            for rule in table.route_rules:
-                target = (rule.network_entity_id or "").lower()
-                if rule.destination in ("0.0.0.0/0", "::/0") and "internetgateway" in target:
+    def _has_internet_route(self, subnet):
+        table = self.network.get_route_table(subnet.route_table_id).data
+        for rule in table.route_rules:
+            gateway = rule.network_entity_id or ""
+            if rule.destination == "0.0.0.0/0" and gateway.startswith("ocid1.internetgateway."):
+                info = self.network.get_internet_gateway(gateway).data
+                if info.is_enabled and info.lifecycle_state == "AVAILABLE":
                     return True
-            return False
-        except Exception:  # cannot tell (permissions, odd setup): do not cry wolf
-            return True
+        return False
+
+    def _allows_ssh(self, subnet):
+        for security_list_id in subnet.security_list_ids:
+            for rule in self.network.get_security_list(security_list_id).data.ingress_security_rules:
+                if rule.source_type != "CIDR_BLOCK" or ipaddress.ip_network(rule.source, strict=False).version != 4:
+                    continue
+                if rule.protocol == "all" or (rule.protocol == "6" and (
+                    not rule.tcp_options or not rule.tcp_options.destination_port_range
+                    or rule.tcp_options.destination_port_range.min <= 22 <= rule.tcp_options.destination_port_range.max
+                )):
+                    return True
+        return False
 
     def _pick_ads(self, all_ads):
         wanted = [a.strip() for a in self.s.availability_domains.split(",") if a.strip()]
-        ads = all_ads if wanted == ["auto"] or not wanted else wanted
-        if self.subnet.availability_domain:  # an AD-specific subnet pins the AD
-            ads = [self.subnet.availability_domain]
+        ads = all_ads if wanted == ["auto"] or not wanted else list(dict.fromkeys(wanted))
+        unknown = set(ads) - set(all_ads)
+        if unknown:
+            raise Fatal(f"Unknown availability domain(s): {', '.join(sorted(unknown))}. Use the names reported by OCI or auto.")
         offering = []
         for ad in ads:
-            try:
-                shapes = self.compute.list_shapes(self.compartment, availability_domain=ad).data
-                if any(sh.shape == SHAPE for sh in shapes):
-                    offering.append(ad)
-            except oci.exceptions.ServiceError:
-                offering.append(ad)  # cannot tell, so do not exclude it
-        return offering or ads
+            shapes = self._all(self.compute.list_shapes, compartment_id=self.compartment, availability_domain=ad)
+            if any(sh.shape == SHAPE for sh in shapes):
+                offering.append(ad)
+        if not offering:
+            raise Fatal(f"OCI does not list {SHAPE} in the selected availability domains.")
+        return offering
 
     def _pick_image(self):
         s = self.s
         if s.image_id != "auto":
-            return self.compute.get_image(s.image_id).data
+            image = self.compute.get_image(s.image_id).data
+            shapes = self._all(self.compute.list_image_shape_compatibility_entries, image_id=image.id)
+            if image.lifecycle_state != "AVAILABLE" or not any(entry.shape == SHAPE for entry in shapes):
+                raise Fatal("The selected image is unavailable or incompatible with VM.Standard.A1.Flex.")
+            validate_image_os(image.operating_system)
+            return image
+        validate_image_os(s.os)
         for version in (s.os_version, None):  # fall back to the newest version of the OS
             query = dict(operating_system=s.os, shape=SHAPE, sort_by="TIMECREATED", sort_order="DESC")
             if version:
                 query["operating_system_version"] = version
-            images = self.compute.list_images(self.compartment, **query).data
+            images = self._all(self.compute.list_images, compartment_id=self.compartment, **query)
+            images = [image for image in images if image.lifecycle_state == "AVAILABLE"
+                      and image.compartment_id is None and image.listing_type in (None, "NONE")]
             if images:
                 if version is None:
                     log.warning(f"No {s.os} {s.os_version} Arm image; using {images[0].display_name} instead.")
@@ -588,11 +672,12 @@ def cmd_status(args):
 # --------------------------------------------------------------------------- setup wizard
 
 
-def ask(question, default=None, check=None):
+def ask(question, default=None, check=None, *, secret=False):
     if not sys.stdin.isatty():
         raise Fatal("'setup' asks questions, so run it in a terminal.")
     while True:
-        answer = input(f"{question}" + (f" [{default}]" if default not in (None, "") else "") + ": ").strip()
+        prompt = f"{question}" + (f" [{default}]" if default not in (None, "") else "") + ": "
+        answer = (getpass.getpass(prompt) if secret else input(prompt)).strip()
         answer = answer or (default or "")
         problem = check(answer) if check else None
         if not problem:
@@ -609,18 +694,20 @@ def must_start_with(prefix, label):
     return lambda v: None if v.startswith(prefix) else f"That does not look like {label} (it starts with '{prefix}')."
 
 
-def make_api_key(directory):
+def make_api_key(directory, filename="oci_api_key.pem"):
     """Create an Oracle API key pair; return (private_path, public_pem, fingerprint)."""
     from cryptography.hazmat.primitives import serialization as ser
     from cryptography.hazmat.primitives.asymmetric import rsa
 
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    private_path = directory / "oci_api_key.pem"
-    private_path.write_bytes(key.private_bytes(ser.Encoding.PEM, ser.PrivateFormat.TraditionalOpenSSL, ser.NoEncryption()))
-    os.chmod(private_path, 0o600)
+    private_path = directory / filename
+    if private_path.exists():
+        key = ser.load_pem_private_key(private_path.read_bytes(), password=None)
+    else:
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        write_private(private_path, key.private_bytes(ser.Encoding.PEM, ser.PrivateFormat.TraditionalOpenSSL, ser.NoEncryption()))
     public = key.public_key()
     der = public.public_bytes(ser.Encoding.DER, ser.PublicFormat.SubjectPublicKeyInfo)
-    digest = hashlib.md5(der).hexdigest()
+    digest = hashlib.md5(der, usedforsecurity=False).hexdigest()
     fingerprint = ":".join(digest[i : i + 2] for i in range(0, 32, 2))
     pem = public.public_bytes(ser.Encoding.PEM, ser.PublicFormat.SubjectPublicKeyInfo).decode()
     return private_path, pem, fingerprint
@@ -630,45 +717,59 @@ def make_ssh_key(directory):
     from cryptography.hazmat.primitives import serialization as ser
     from cryptography.hazmat.primitives.asymmetric import ed25519
 
-    key = ed25519.Ed25519PrivateKey.generate()
     private_path = directory / "a1_ssh_key"
-    private_path.write_bytes(key.private_bytes(ser.Encoding.PEM, ser.PrivateFormat.OpenSSH, ser.NoEncryption()))
-    os.chmod(private_path, 0o600)
+    if private_path.exists():
+        key = ser.load_ssh_private_key(private_path.read_bytes(), password=None)
+    else:
+        key = ed25519.Ed25519PrivateKey.generate()
+        write_private(private_path, key.private_bytes(ser.Encoding.PEM, ser.PrivateFormat.OpenSSH, ser.NoEncryption()))
     public = key.public_key().public_bytes(ser.Encoding.OpenSSH, ser.PublicFormat.OpenSSH).decode()
-    (directory / "a1_ssh_key.pub").write_text(public + "\n")
+    write_private(private_path.with_suffix(".pub"), (public + "\n").encode())
     return private_path, public
 
 
-def setup_credentials():
-    """Return the oci_config_file setting to use (creating the credentials if needed)."""
+def config_reference(path):
+    return str(path.relative_to(ROOT) if path.is_relative_to(ROOT) else path)
+
+
+def setup_credentials(current):
+    """Select existing credentials or authenticate with a staged config."""
     default_config = Path.home() / ".oci" / "config"
     mine = LOCAL / "oci_config"
-    for path, label in ((mine, "your saved Oracle credentials"), (default_config, "the Oracle CLI credentials in ~/.oci/config")):
+    pending = LOCAL / "oci_config.pending"
+    choices = [(mine, "your saved Oracle credentials"), (default_config, "the Oracle CLI credentials in ~/.oci/config")]
+    if current:
+        current_path = resolve_path(current.oci_config_file)
+        choices = [(current_path, "the current configuration"), *((p, label) for p, label in choices if p != current_path)]
+    for path, label in choices:
         if path.is_file() and ask_yes(f"Found {label}. Use them?", default=True):
-            return ".local/oci_config" if path == mine else str(path)
+            return path
+
+    settings = Settings(oci_config_file=config_reference(pending))
+    if pending.is_file() and ask_yes("Resume registration of the API key from the previous setup?", default=True):
+        config = load_oci_config(settings)
+        key_path = Path(config["key_file"])
+        _, public_pem, fingerprint = make_api_key(key_path.parent, key_path.name)
+        if fingerprint != config["fingerprint"]:
+            raise Fatal("The staged OCI key changed. Rerun setup and start a fresh key registration.")
+    else:
+        print(
+            "\nConnect to your Oracle account at https://cloud.oracle.com.\n"
+            "  - Profile > User settings: copy your User OCID.\n"
+            "  - Profile > Tenancy: copy the Tenancy OCID and the Home region identifier.\n"
+        )
+        user = ask("User OCID", check=must_start_with("ocid1.user.", "a user OCID"))
+        tenancy = ask("Tenancy OCID", check=must_start_with("ocid1.tenancy.", "a tenancy OCID"))
+        region = ask(
+            "Home region identifier (e.g. ap-mumbai-1)",
+            check=lambda v: None if re.fullmatch(r"[a-z]+-[a-z0-9-]+-\d+", v) else "Use the identifier form, like us-ashburn-1.",
+        )
+        key_path, public_pem, fingerprint = make_api_key(LOCAL, f"oci_api_key-{uuid.uuid4().hex}.pem")
+        config = {"user": user, "tenancy": tenancy, "region": region, "fingerprint": fingerprint, "key_file": key_path.name}
+        write_private(pending, ini_bytes("DEFAULT", config))
 
     print(
-        "\nStep 1 of 3: connect to your Oracle account\n"
-        "  Open https://cloud.oracle.com and sign in. Then:\n"
-        "  - Click your profile icon (top right) > 'User settings' > copy the OCID (starts with ocid1.user).\n"
-        "  - Click your profile icon > 'Tenancy: ...' > copy the OCID (starts with ocid1.tenancy) and note the\n"
-        "    'Home region' identifier shown on that page (for example ap-mumbai-1).\n"
-    )
-    user = ask("User OCID", check=must_start_with("ocid1.user.", "a user OCID"))
-    tenancy = ask("Tenancy OCID", check=must_start_with("ocid1.tenancy.", "a tenancy OCID"))
-    region = ask(
-        "Home region identifier (e.g. ap-mumbai-1)",
-        check=lambda v: None if re.fullmatch(r"[a-z]+-[a-z0-9]+-\d+", v) else "Use the identifier form, like us-ashburn-1.",
-    )
-    LOCAL.mkdir(parents=True, exist_ok=True)
-    private_path, public_pem, fingerprint = make_api_key(LOCAL)
-    config_path = LOCAL / "oci_config"
-    config_text = f"[DEFAULT]\nuser={user}\nfingerprint={fingerprint}\ntenancy={tenancy}\nregion={region}\nkey_file={private_path.name}\n"
-    config_path.write_text(config_text)
-    os.chmod(config_path, 0o600)
-
-    print(
-        "\nI created a new API key for this tool. Now give it to Oracle:\n"
+        "\nRegister this API key with Oracle if you haven't already:\n"
         "  Profile icon > 'User settings' > 'Tokens and keys' (or 'API keys') > 'Add API key' >\n"
         "  'Paste a public key' > paste everything between the lines below > 'Add'.\n"
         "  (If a configuration-file preview appears, ignore it; the tool already has it.)\n"
@@ -676,86 +777,122 @@ def setup_credentials():
     print(public_pem)
     while True:
         ask("Press Enter once you have added the key")
-        settings = Settings(oci_config_file=".local/oci_config")
         try:
             cloud = Cloud.connect(settings)
-            cloud.identity.get_user(user)
-            subs = cloud.identity.list_region_subscriptions(tenancy).data
-            home = next((r.region_name for r in subs if r.is_home_region), region)
-            if home != region:
-                print(f"  Note: your home region is {home}, not {region}. Fixed.")
-                config_path.write_text(config_text.replace(f"region={region}", f"region={home}"))
+            cloud.verify_account()
             print("  [ok] Oracle accepted the key.")
-            return ".local/oci_config"
+            return pending
+        except Fatal as e:
+            if not str(e).startswith("Oracle does not accept your API key"):
+                raise
+            print("  Oracle did not accept the key. Check the User OCID and confirm the public key was added.")
         except oci.exceptions.ServiceError as e:
-            print(f"  ! Oracle said {e.status} {e.code}. Usually the key was not added yet, or was pasted incompletely.")
-        except NETWORK_ERRORS as e:
-            print(f"  ! Cannot reach Oracle: {e}")
+            if classify(e) == "fatal":
+                raise Fatal(explain(e)) from None
+            print(f"  Oracle said {e.status} {e.code}. Try again when ready.")
+        except NETWORK_ERRORS:
+            print("  Cannot reach Oracle. Check your connection and try again.")
+
+
+def ini_bytes(section, values):
+    parser = configparser.ConfigParser(interpolation=None)
+    parser[section] = {key: str(value) for key, value in values.items()}
+    output = io.StringIO()
+    parser.write(output)
+    return output.getvalue().encode("utf-8")
 
 
 def cmd_setup(args):
-    LOCAL.mkdir(parents=True, exist_ok=True)
-    print("A1 Hunter setup: about 3 minutes. Press Ctrl+C to quit at any time.\n")
+    if not sys.stdin.isatty():
+        raise Fatal("Run setup in an interactive terminal.")
+    print("A1 Hunter setup. Press Ctrl+C to quit at any time.\n")
     if SETTINGS_FILE.is_file() and not ask_yes("Settings already exist. Redo them?", default=False):
-        print("Keeping your settings. Run 'python3 hunter.py check' to verify them.")
-        return EXIT_OK
+        return cmd_check(args)
 
-    config_setting = setup_credentials()
-    base = Settings(oci_config_file=config_setting)
+    try:
+        current = load_settings() if SETTINGS_FILE.is_file() else None
+    except Fatal:
+        current = None
+    config_path = setup_credentials(current)
+    base = dataclasses.replace(current or Settings(), oci_config_file=config_reference(config_path))
+    base.display_name = ask("Server name", base.display_name)
     cloud = Cloud.connect(base)
-    used_ocpus, used_mem, used_gb, _ = with_network_retries(cloud.usage)
-    left_ocpus, left_mem, left_gb = FREE_OCPUS - used_ocpus, FREE_MEMORY_GB - used_mem, FREE_STORAGE_GB - used_gb
-    if left_ocpus < 1 or left_mem < 1:
-        raise Fatal("Your free Arm allowance is already fully used by existing servers. Nothing to create.")
+    cloud.verify_account()
+    if not cloud.find_instance():
+        used_ocpus, used_mem, used_gb, _ = cloud.usage()
+        left_ocpus = math.floor(FREE_OCPUS - used_ocpus)
+        left_mem = math.floor(FREE_MEMORY_GB - used_mem)
+        left_gb = FREE_STORAGE_GB - used_gb
+        if min(left_ocpus, left_mem) < 1:
+            raise Fatal("There is no free Arm allowance left for a new VM. Check existing Arm servers in the tenancy.")
+        image = cloud._pick_image()
+        minimum = max(MIN_BOOT_GB, math.ceil((image.size_in_mbs or 0) / 1024))
+        if left_gb < minimum:
+            raise Fatal(f"Only {max(0, left_gb)} GB of free storage is left. This image requires at least {minimum} GB.")
 
-    print(
-        f"\nStep 2 of 3: the server\n  Free allowance left: {left_ocpus} OCPU, {left_mem} GB RAM, {left_gb} GB disk.\n"
-        "  Just press Enter to take everything that is left (recommended)."
-    )
-    name = ask("Server name", "a1-free")
-    ocpus = int(ask("OCPUs", str(left_ocpus), lambda v: None if v.isdigit() and 1 <= int(v) <= left_ocpus else f"Pick 1 to {left_ocpus}."))
-    memory = int(ask("RAM in GB", str(min(left_mem, ocpus * 6)), lambda v: None if v.isdigit() and ocpus <= int(v) <= left_mem else f"Pick {ocpus} to {left_mem}."))
-    boot_default = min(left_gb, 100)
-    boot = int(ask("Disk in GB", str(boot_default), lambda v: None if v.isdigit() and MIN_BOOT_GB <= int(v) <= left_gb else f"Pick {MIN_BOOT_GB} to {left_gb}."))
+        print(f"\nFree allowance left: {left_ocpus} OCPU, {left_mem} GB RAM, {left_gb} GB disk.")
+        base.ocpus = ask_size("OCPUs", base.ocpus, 1, min(left_ocpus, left_mem))
+        base.memory_in_gbs = ask_size("RAM in GB", base.memory_in_gbs, base.ocpus, left_mem)
+        base.boot_volume_gb = ask_size("Disk in GB", base.boot_volume_gb, minimum, left_gb)
 
     print(
         "\nStep 3 of 3: how you will log in\n"
         "  Paste your SSH PUBLIC key (one line starting with ssh-, from the id_*.pub file on your own computer),\n"
         "  or just press Enter and I will create a key pair for you."
     )
-    ssh = ask("SSH public key", "", lambda v: None if not v or v.startswith(("ssh-", "ecdsa-")) else "That is not a public key line. It must start with ssh-.")
-    if not ssh:
-        private_path, ssh = make_ssh_key(LOCAL)
-        print(f"  Created {private_path}. Copy that file to your computer (it is how you log in) and keep it safe.")
+    if not base.ssh_public_key or not ask_yes("Keep your configured SSH public key?", default=True):
+        base.ssh_public_key = ask("SSH public key (Enter to use a key generated here)", check=check_ssh_input)
+        if not base.ssh_public_key:
+            private_path, base.ssh_public_key = make_ssh_key(LOCAL)
+            print(f"  Use {private_path} with ssh -i on this host. Keep that private key safe.")
 
-    telegram_token = telegram_chat = ""
-    if ask_yes("\nWant Telegram notifications when the server is ready?", default=False):
-        print("  Create a bot with @BotFather to get a token, then message your bot once, and get your chat id from @userinfobot.")
-        telegram_token = ask("Bot token")
-        telegram_chat = ask("Your chat id")
+    if ask_yes("Enable Telegram notifications?", default=bool(base.telegram_bot_token)):
+        if not base.telegram_bot_token or not ask_yes("Keep your saved Telegram credentials?", default=True):
+            print("  Create a bot with @BotFather, send it a message, then obtain your Telegram chat ID.")
+            base.telegram_bot_token = ask("Bot token", check=required_input, secret=True)
+            base.telegram_chat_id = ask("Your chat ID", check=required_input)
+    else:
+        base.telegram_bot_token = base.telegram_chat_id = ""
 
-    SETTINGS_FILE.write_text(
-        "[settings]\n"
-        f"display_name = {name}\n"
-        f"ocpus = {ocpus}\n"
-        f"memory_in_gbs = {memory}\n"
-        f"boot_volume_gb = {boot}\n"
-        "os = Canonical Ubuntu\n"
-        "os_version = 24.04\n"
-        f"ssh_public_key = {ssh}\n"
-        f"oci_config_file = {config_setting}\n"
-        "retry_seconds = 30\n"
-        "# Normally left alone: 'auto' picks the right value for your account.\n"
-        "compartment_id = auto\n"
-        "availability_domains = auto\n"
-        "image_id = auto\n"
-        "subnet_id = auto\n"
-        f"telegram_bot_token = {telegram_token}\n"
-        f"telegram_chat_id = {telegram_chat}\n"
-    )
-    os.chmod(SETTINGS_FILE, 0o600)
-    print("\nSettings saved. Checking that everything works...\n")
-    return cmd_check(args)
+    base.validate()
+    existing = cloud.prepare()
+    pending = LOCAL / "oci_config.pending"
+    if config_path == pending:
+        destination = LOCAL / "oci_config"
+        if destination.exists() and destination.read_bytes() != pending.read_bytes():
+            key_name = Path(load_oci_config(base)["key_file"]).stem
+            destination = LOCAL / f"oci_config-{key_name.removeprefix('oci_api_key-')}"
+        write_private(destination, pending.read_bytes())
+        base.oci_config_file = config_reference(destination)
+    values = dataclasses.asdict(base)
+    del values["ssh_key_text"]
+    write_private(SETTINGS_FILE, ini_bytes("settings", values))
+    if config_path == pending:
+        pending.unlink(missing_ok=True)
+    print("\nSettings saved. Preflight passed.")
+    if existing:
+        print(f"The server '{existing.display_name}' already exists ({existing.lifecycle_state}).")
+    return EXIT_OK
+
+
+def ask_size(label, current, minimum, maximum):
+    return int(ask(
+        label, str(min(max(current, minimum), maximum)),
+        lambda value: None if re.fullmatch(r"[0-9]{1,3}", value) and minimum <= int(value) <= maximum
+        else f"Pick {minimum} to {maximum}.",
+    ))
+
+
+def check_ssh_input(value):
+    if value:
+        try:
+            public_key(value)
+        except (ValueError, UnsupportedAlgorithm):
+            return "Paste a valid OpenSSH public key line from your .pub file."
+
+
+def required_input(value):
+    return None if value else "This field is required."
 
 
 # --------------------------------------------------------------------------- entry point
