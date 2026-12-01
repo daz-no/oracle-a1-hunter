@@ -23,6 +23,7 @@ import math
 import os
 import random
 import re
+import shlex
 import sys
 import tempfile
 import time
@@ -44,6 +45,7 @@ SETTINGS_FILE = LOCAL / "settings.ini"
 LOG_FILE = LOCAL / "hunter.log"
 LOCK_FILE = LOCAL / "hunter.lock"
 RESULT_FILE = LOCAL / "RESULT.txt"
+LAUNCH_STATE_FILE = LOCAL / "launch-state.json"
 
 SHAPE = "VM.Standard.A1.Flex"
 # Always Free Arm allowance: 2 OCPU / 12 GB in total (docs.oracle.com, Always Free Resources).
@@ -54,6 +56,9 @@ MIN_BOOT_GB = 50
 DEAD_STATES = ("TERMINATING", "TERMINATED")
 HEARTBEAT_SECONDS = 6 * 3600
 MAX_WAIT_SECONDS = 300
+RETRY_TOKEN_MAX_AGE = 23 * 3600  # Leave a margin before OCI's 24-hour expiry.
+PROVISIONING_TIMEOUT = 600
+REQUEST_TAG = "a1-hunter-request"
 
 EXIT_OK, EXIT_UNEXPECTED, EXIT_FATAL = 0, 1, 2
 
@@ -71,6 +76,10 @@ NETWORK_ERRORS = (
 
 class Fatal(Exception):
     """A problem retrying cannot fix. The message tells the user what to do."""
+
+
+class StillProvisioning(Exception):
+    """The service can continue polling the same instance after a restart."""
 
 
 def write_private(path, data):
@@ -205,9 +214,11 @@ def classify(e):
     message = (e.message or "").lower()
     if e.status == 429:
         return "rate"
+    if e.code in ("LimitExceeded", "QuotaExceeded") or e.status in (401, 403, 404):
+        return "fatal"
     if e.code == "OutOfHostCapacity" or re.search(r"\bout of (?:host )?capacity\b", message):
         return "capacity"
-    if e.code in ("LimitExceeded", "QuotaExceeded") or e.status in (400, 401, 403, 404):
+    if 400 <= e.status < 500 and e.status not in (408, 409):
         return "fatal"
     return "transient"  # 5xx, 409 and anything unfamiliar: just try again
 
@@ -311,15 +322,32 @@ class Cloud:
     def _all(self, call, **kw):
         return oci.pagination.list_call_get_all_results(call, **kw).data
 
+    @property
+    def target(self):
+        return [self.tenancy, self.region, self.compartment, self.s.display_name]
+
     def find_instance(self):
-        """The live instance with our display name, or None. Raises if the name is taken by a non-A1."""
+        """Find the unique A1 instance with this name, including one still terminating."""
         found = self._all(self.compute.list_instances, compartment_id=self.compartment, display_name=self.s.display_name)
-        live = [i for i in found if i.lifecycle_state not in DEAD_STATES]
+        live = [i for i in found if i.lifecycle_state != "TERMINATED"]
         if not live:
             return None
+        if len(live) != 1:
+            raise Fatal(f"More than one instance is named '{self.s.display_name}'. Resolve the name conflict in the OCI Console.")
         if live[0].shape != SHAPE:
             raise Fatal(f"An existing instance is already called '{self.s.display_name}' ({live[0].shape}). Pick another display_name.")
         return live[0]
+
+    def get_instance(self, instance_id):
+        try:
+            return self.compute.get_instance(instance_id).data
+        except oci.exceptions.ServiceError as e:
+            if e.status == 404:
+                raise Fatal(
+                    "OCI could not find the tracked instance or denied access. Check its OCID from the launch "
+                    "state against the OCI Console before allowing a replacement."
+                ) from None
+            raise
 
     def verify_account(self):
         try:
@@ -499,7 +527,7 @@ class Cloud:
                 return images[0]
         raise Fatal(f"No '{s.os}' Arm image exists in your region. Check the 'os' setting.")
 
-    def launch(self, ad):
+    def launch_request(self, ad, token):
         s = self.s
         details = oci.core.models.LaunchInstanceDetails(
             availability_domain=ad,
@@ -512,82 +540,217 @@ class Cloud:
             ),
             create_vnic_details=oci.core.models.CreateVnicDetails(assign_public_ip=True, subnet_id=self.subnet.id),
             metadata={"ssh_authorized_keys": s.ssh_key_text},
+            freeform_tags={REQUEST_TAG: token},
             availability_config=oci.core.models.LaunchInstanceAvailabilityConfigDetails(recovery_action="RESTORE_INSTANCE"),
         )
-        # NoneRetryStrategy: a hidden SDK retry after a timeout could create a duplicate server.
-        return self.compute.launch_instance(details, retry_strategy=oci.retry.NoneRetryStrategy()).data
+        return self.compute.base_client.sanitize_for_serialization(details)
 
-    def public_ip(self, instance_id, tries=30):
-        for _ in range(tries):
-            try:
-                for att in self.compute.list_vnic_attachments(self.compartment, instance_id=instance_id).data:
-                    if att.lifecycle_state == "ATTACHED":
-                        ip = self.network.get_vnic(att.vnic_id).data.public_ip
-                        if ip:
-                            return ip
-            except (oci.exceptions.ServiceError,) + NETWORK_ERRORS:
-                pass
-            sleep(10)
-        return None
+    def launch(self, request, token):
+        return self.compute.launch_instance(
+            request, opc_retry_token=token, retry_strategy=oci.retry.NoneRetryStrategy(),
+        ).data
+
+    def public_ip(self, instance_id):
+        for attachment in self._all(self.compute.list_vnic_attachments, compartment_id=self.compartment, instance_id=instance_id):
+            if attachment.lifecycle_state == "ATTACHED":
+                vnic = self.network.get_vnic(attachment.vnic_id).data
+                if vnic.is_primary:
+                    return vnic.public_ip
 
 
 # --------------------------------------------------------------------------- the hunt
 
 
-def login_user(os_name):
-    return "opc" if "oracle" in os_name.lower() else "ubuntu"
+class LaunchJournal:
+    """Durable local identity for a pending request or a known OCI instance."""
 
+    def __init__(self, cloud, path=None):
+        self.cloud = cloud
+        self.path = LAUNCH_STATE_FILE if path is None else path
 
-def finish(cloud, notifier, instance, attempts=None):
-    ip = cloud.public_ip(instance.id)
-    how = f"after {attempts} attempts " if attempts else ""
-    user = login_user(cloud.s.os)
-    if ip:
-        text = f"SUCCESS: '{instance.display_name}' is {how}ready. Log in with: ssh {user}@{ip}"
-    else:
-        text = f"SUCCESS: '{instance.display_name}' was created {how}but has no IP yet; see the Oracle console."
+    def read(self):
+        try:
+            record = json.loads(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        except (ValueError, OSError):
+            raise Fatal(f"Cannot read {self.path}. Reconcile the launch in the OCI Console before retrying.") from None
+        if not isinstance(record, dict) or record.get("version") != 1:
+            raise Fatal(f"Invalid launch state in {self.path}. Reconcile the launch in the OCI Console.")
+        if record.get("target") != self.cloud.target:
+            raise Fatal(
+                "Launch state belongs to a different tenancy, region, compartment, or name. "
+                "Restore the original settings or reconcile and archive .local/launch-state.json before changing targets."
+            )
+        if record.get("instance_id"):
+            if isinstance(record["instance_id"], str):
+                return record
+        else:
+            request, token, created = (record.get(k) for k in ("request", "token", "created"))
+            if (isinstance(request, dict) and isinstance(token, str)
+                    and re.fullmatch(r"[0-9a-f]{32}", token) and isinstance(created, (int, float))
+                    and math.isfinite(created) and request.get("shape") == SHAPE
+                    and request.get("compartmentId") == self.cloud.compartment
+                    and request.get("displayName") == self.cloud.s.display_name
+                    and isinstance(request.get("availabilityDomain"), str)
+                    and request.get("freeformTags") == {REQUEST_TAG: token}):
+                return record
+        raise Fatal(f"Incomplete launch state in {self.path}. Reconcile the launch in the OCI Console.")
+
+    def write(self, **fields):
+        record = {"version": 1, "target": self.cloud.target, **fields}
+        write_private(self.path, json.dumps(record, indent=2).encode() + b"\n")
+        return record
+
+    def begin(self, ad):
+        token = uuid.uuid4().hex
+        return self.write(
+            request=self.cloud.launch_request(ad, token), token=token, created=time.time(),
+            settings=self.settings_fingerprint(),
+        )
+
+    def settings_fingerprint(self):
+        settings = self.cloud.s
+        values = (settings.ocpus, settings.memory_in_gbs, settings.boot_volume_gb, settings.os, settings.os_version,
+                  settings.ssh_key_text, settings.subnet_id, settings.image_id, settings.availability_domains)
+        return hashlib.sha256(json.dumps(values).encode()).hexdigest()
+
+    def confirm(self, instance, pending=None):
+        return self.write(instance_id=instance.id, **({"request": pending["request"]} if pending else {}))
+
+    def clear_rejected(self):
+        self.path.unlink(missing_ok=True)
+
+    def reconcile(self, pending):
+        existing = self.cloud.find_instance()
+        if not existing:
+            return None
+        if (existing.freeform_tags or {}).get(REQUEST_TAG) != pending["token"]:
+            raise Fatal(
+                "An instance with the target name exists but does not match the pending launch. "
+                "Compare its tags and OCID in the OCI Console before resuming."
+            )
+        return existing
+
+    def verify_retry(self, pending):
+        age = time.time() - pending["created"]
+        if not 0 <= age < RETRY_TOKEN_MAX_AGE:
+            raise Fatal(
+                "The pending OCI retry token is too old or its clock time is invalid. "
+                "Check the target and launch tag in the OCI Console before archiving .local/launch-state.json."
+            )
+        if pending.get("settings") != self.settings_fingerprint():
+            raise Fatal(
+                "Launch settings changed while a request was pending. Restore the original settings "
+                "or reconcile the saved request in the OCI Console."
+            )
+
+def ssh_instructions(cloud, instance, ip, record):
+    request = record.get("request") if record else None
+    image_id = getattr(instance, "image_id", None) or getattr(getattr(instance, "source_details", None), "image_id", None)
+    if not image_id and request:
+        image_id = request["sourceDetails"]["imageId"]
+    os_name = None
+    if image_id:
+        try:
+            os_name = cloud.compute.get_image(image_id).data.operating_system
+        except (oci.exceptions.ServiceError,) + NETWORK_ERRORS:
+            pass
     try:
-        LOCAL.mkdir(parents=True, exist_ok=True)
-        RESULT_FILE.write_text(text + f"\nInstance OCID: {instance.id}\n")
-    except OSError:
-        pass
-    notifier.send(text)
+        validate_image_os(os_name)
+    except Fatal:
+        return f"Public IP: {ip}. Check the image's default SSH user in OCI (Ubuntu: ubuntu, Oracle Linux: opc)."
+    user = "opc" if os_name.lower().startswith("oracle linux") else "ubuntu"
+    key = request["metadata"]["ssh_authorized_keys"] if request else cloud.s.ssh_key_text
+    command = ["ssh"]
+    identities = [LOCAL / "a1_ssh_key.pub"]
+    if not cloud.s.ssh_public_key.startswith(("ssh-", "ecdsa-", "sk-")):
+        identities.append(resolve_path(cloud.s.ssh_public_key))
+    for public in identities:
+        private = public.with_suffix("")
+        if public.suffix == ".pub" and private.is_file() and public.is_file():
+            if public.read_text(encoding="utf-8").split()[:2] == key.split()[:2]:
+                command.extend(["-i", str(private)])
+                break
+    command.append(f"{user}@{ip}")
+    return f"SSH from a host with the matching private key: {shlex.join(command)}"
 
 
-def hunt(cloud, notifier):
-    """Try to launch until it works. Returns the instance. Raises Fatal for unfixable errors."""
-    base = wait = cloud.s.retry_seconds
-    attempts, last_beat, reported = 0, time.monotonic(), set()
+def finish(cloud, notifier, instance_id, record):
+    deadline = time.monotonic() + PROVISIONING_TIMEOUT
+    log.info("OCI instance %s is tracked. Waiting for RUNNING and a public IP.", instance_id)
     while True:
-        for ad in cloud.ads:
-            attempts += 1
-            try:
-                instance = cloud.launch(ad)
-                notifier.send(f"Capacity found in {ad}!")
-                return instance, attempts
-            except oci.exceptions.ServiceError as e:
-                kind = classify(e)
-                if kind == "fatal":
-                    raise Fatal(explain(e))
-                wait = min(wait * 2, MAX_WAIT_SECONDS) if kind == "rate" else base
-                log.info(f"[{attempts}] {ad}: {e.status} {e.message}" + (f" (backing off to {wait}s)" if kind == "rate" else ""))
-                if kind == "transient" and (e.code, e.status) not in reported:
-                    reported.add((e.code, e.status))
-                    notifier.send(f"Unexpected response from Oracle (still retrying): {e.status} {e.code} {e.message}")
-            except NETWORK_ERRORS as e:
-                wait = base
-                log.info(f"[{attempts}] network problem: {e}")
-                # The request may have reached Oracle even though we never saw the answer.
-                try:
-                    existing = cloud.find_instance()
-                except (oci.exceptions.ServiceError,) + NETWORK_ERRORS:
-                    existing = None
-                if existing:
-                    return existing, attempts
-            sleep(wait + random.uniform(0, wait * 0.2))
-        if time.monotonic() - last_beat > HEARTBEAT_SECONDS:
-            notifier.send(f"Still trying: {attempts} attempts so far. Nothing to do on your side.")
+        instance = cloud.get_instance(instance_id)
+        state = instance.lifecycle_state
+        if state in DEAD_STATES or state == "STOPPED":
+            raise Fatal(f"The tracked instance is {state}. Check it in the OCI Console before attempting a replacement.")
+        if state == "RUNNING":
+            ip = cloud.public_ip(instance_id)
+            if ip:
+                text = f"Ready: '{instance.display_name}' is RUNNING. {ssh_instructions(cloud, instance, ip, record)}"
+                result = f"{text}\nInstance OCID: {instance_id}\n".encode()
+                if not RESULT_FILE.is_file() or RESULT_FILE.read_bytes() != result:
+                    write_private(RESULT_FILE, result)
+                    notifier.send(text)
+                else:
+                    log.info(text)
+                return
+        if time.monotonic() >= deadline:
+            if state == "RUNNING":
+                raise Fatal("The tracked instance is RUNNING without a public IP. Check its VNIC in the OCI Console.")
+            raise StillProvisioning(f"The tracked instance is {state}. Run again to continue waiting for it.")
+        sleep(10)
+
+
+def hunt(cloud, notifier, journal, pending=None):
+    """Launch once per token and keep durable state until OCI resolves the request."""
+    base = wait = cloud.s.retry_seconds
+    attempts, last_beat = 0, time.monotonic()
+    last_full_ad = None
+    uncertain = pending is not None
+    while True:
+        if pending is None:
+            existing = with_network_retries(cloud.find_instance if cloud.ads else cloud.prepare)
+            if existing:
+                return journal.confirm(existing)
+            index = (cloud.ads.index(last_full_ad) + 1) % len(cloud.ads) if last_full_ad in cloud.ads else 0
+            pending = journal.begin(cloud.ads[index])
+            uncertain = False
+        else:
+            existing = with_network_retries(lambda: journal.reconcile(pending))
+            if existing:
+                return journal.confirm(existing, pending)
+            journal.verify_retry(pending)
+
+        ad = pending["request"]["availabilityDomain"]
+        attempts += 1
+        try:
+            instance = cloud.launch(pending["request"], pending["token"])
+        except oci.exceptions.ServiceError as e:
+            kind = classify(e)
+            if e.code == "InvalidatedRetryToken":
+                raise Fatal("OCI invalidated the pending token. Reconcile the request in the OCI Console before retrying.") from None
+            if kind == "fatal":
+                if not uncertain:
+                    journal.clear_rejected()
+                raise Fatal(explain(e)) from None
+            if kind == "capacity":
+                last_full_ad, pending = ad, None
+                journal.clear_rejected()
+            elif kind == "transient":
+                uncertain = True
+            wait = min(wait * 2, max(base, MAX_WAIT_SECONDS)) if kind == "rate" else base
+            log.info("[%d] %s: %s %s. Retrying in about %ds.", attempts, ad, e.status, e.message, wait)
+        except NETWORK_ERRORS:
+            uncertain, wait = True, base
+            log.info("[%d] %s: launch response unknown. Retrying the same OCI request in about %ds.", attempts, ad, wait)
+        else:
+            return journal.confirm(instance, pending)
+
+        if time.monotonic() - last_beat >= HEARTBEAT_SECONDS:
+            notifier.send(f"Still hunting for {cloud.s.display_name}. {attempts} launch requests since startup.")
             last_beat = time.monotonic()
+        sleep(wait + random.uniform(0, wait * 0.2))
 
 
 def with_network_retries(fn, base=30):
@@ -605,17 +768,25 @@ def with_network_retries(fn, base=30):
 
 
 def acquire_lock():
-    """One hunter at a time, or two could each create a server."""
+    """Hold an OS-managed lock for this checkout until the handle is closed."""
+    LOCAL.mkdir(mode=0o700, parents=True, exist_ok=True)
+    handle = open(LOCK_FILE, "a+b")
     try:
-        import fcntl
-    except ImportError:  # Windows: no lock, run it once
-        return None
-    LOCAL.mkdir(parents=True, exist_ok=True)
-    handle = open(LOCK_FILE, "w")
-    try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if os.name == "nt":
+            import msvcrt
+
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
-        raise Fatal("Another hunter is already running (check: systemctl status oci-hunter). Not starting a second one.")
+        handle.close()
+        raise Fatal("Cannot lock this checkout. Stop any other hunter or setup process and check local permissions.") from None
     return handle
 
 
@@ -625,48 +796,71 @@ def acquire_lock():
 def cmd_check(args):
     settings = load_settings()
     cloud = Cloud.connect(settings)
-    existing = cloud.prepare()
+    journal = LaunchJournal(cloud)
+    record = journal.read()
+    if record:
+        cloud.verify_account()
+        existing = lookup_recorded_instance(cloud, journal, record)
+        if not existing:
+            journal.verify_retry(record)
+            print("A launch is pending. 'run' will reconcile it and reuse the saved OCI request.")
+            return EXIT_OK
+    else:
+        existing = cloud.prepare()
     if existing:
-        print(f"\nThe server '{existing.display_name}' already exists ({existing.lifecycle_state}). Nothing to do.")
+        if existing.lifecycle_state in DEAD_STATES or existing.lifecycle_state == "STOPPED":
+            raise Fatal(f"The existing instance is {existing.lifecycle_state}. Review it in the OCI Console.")
+        print(f"\nThe server '{existing.display_name}' already exists ({existing.lifecycle_state}).")
     else:
         print("\nEverything checks out. Start the hunt with: python3 hunter.py run  (or ./install.sh to run it as a service)")
     return EXIT_OK
 
 
 def cmd_run(args):
-    settings = load_settings()
-    notifier = Notifier(settings)
-    lock = acquire_lock()  # noqa: F841  (held until exit)
-    cloud = Cloud.connect(settings)
-    existing = with_network_retries(cloud.prepare)
-    if existing:
-        log.info("The server already exists; nothing to do.")
-        finish(cloud, notifier, existing)
-        return EXIT_OK
-    notifier.send(
-        f"Hunting for {SHAPE}: {settings.ocpus} OCPU / {settings.memory_in_gbs} GB RAM / {settings.boot_volume_gb} GB disk. "
-        f"Trying every ~{settings.retry_seconds}s. I will tell you when it is done."
-    )
-    instance, attempts = hunt(cloud, notifier)
-    finish(cloud, notifier, instance, attempts)
+    with acquire_lock():
+        settings = load_settings()
+        notifier = Notifier(settings)
+        cloud = Cloud.connect(settings)
+        journal = LaunchJournal(cloud)
+        record = journal.read()
+        if record:
+            with_network_retries(cloud.verify_account)
+        else:
+            existing = with_network_retries(cloud.prepare)
+            if existing:
+                record = journal.confirm(existing)
+        if not record or not record.get("instance_id"):
+            notifier.send(f"Hunting for {settings.display_name} ({SHAPE}). Retrying about every {settings.retry_seconds}s.")
+            record = hunt(cloud, notifier, journal, record)
+        finish(cloud, notifier, record["instance_id"], record)
     return EXIT_OK
 
 
 def cmd_status(args):
     settings = load_settings()
     cloud = Cloud.connect(settings)
-    existing = with_network_retries(cloud.find_instance)
+    journal = LaunchJournal(cloud)
+    record = journal.read()
+    existing = lookup_recorded_instance(cloud, journal, record) if record else cloud.find_instance()
     if existing:
-        ip = cloud.public_ip(existing.id, tries=1)
-        print(f"Server '{existing.display_name}': {existing.lifecycle_state}, IP {ip or 'not assigned yet'}")
+        ip = cloud.public_ip(existing.id) if existing.lifecycle_state == "RUNNING" else None
+        print(f"Server '{existing.display_name}': {existing.lifecycle_state}")
         if ip:
-            print(f"Log in with: ssh {login_user(settings.os)}@{ip}")
+            print(ssh_instructions(cloud, existing, ip, record))
+        elif existing.lifecycle_state == "RUNNING":
+            print("Waiting for a public IP.")
+    elif record:
+        print("An OCI launch is pending. See the service log for the latest attempt.")
     else:
-        print(f"No server called '{settings.display_name}' yet; the hunter is still working on it (or not running).")
+        print(f"No server called '{settings.display_name}' yet. Check the service with 'systemctl status oci-hunter'.")
     if LOG_FILE.is_file():
         print("\nLatest log lines:")
         print("".join(LOG_FILE.read_text(errors="replace").splitlines(keepends=True)[-6:]), end="")
     return EXIT_OK
+
+
+def lookup_recorded_instance(cloud, journal, record):
+    return cloud.get_instance(record["instance_id"]) if record.get("instance_id") else journal.reconcile(record)
 
 
 # --------------------------------------------------------------------------- setup wizard
@@ -805,6 +999,11 @@ def ini_bytes(section, values):
 def cmd_setup(args):
     if not sys.stdin.isatty():
         raise Fatal("Run setup in an interactive terminal.")
+    with acquire_lock():
+        return setup_wizard(args)
+
+
+def setup_wizard(args):
     print("A1 Hunter setup. Press Ctrl+C to quit at any time.\n")
     if SETTINGS_FILE.is_file() and not ask_yes("Settings already exist. Redo them?", default=False):
         return cmd_check(args)
@@ -905,7 +1104,7 @@ def configure_logging(to_file):
     console.setFormatter(logging.Formatter("%(asctime)s %(message)s", "%H:%M:%S") if to_file else logging.Formatter("%(message)s"))
     root.addHandler(console)
     if to_file:
-        LOCAL.mkdir(parents=True, exist_ok=True)
+        LOCAL.mkdir(mode=0o700, parents=True, exist_ok=True)
         rotating = logging.handlers.RotatingFileHandler(LOG_FILE, maxBytes=1_000_000, backupCount=3, encoding="utf-8")
         rotating.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
         root.addHandler(rotating)
@@ -929,6 +1128,9 @@ def main(argv=None):
     except Fatal as e:
         log.error(f"\nSTOPPED: {e}")
         return EXIT_FATAL
+    except StillProvisioning as e:
+        log.info("%s", e)
+        return EXIT_UNEXPECTED
     except oci.exceptions.ServiceError as e:
         log.error(f"\nSTOPPED: {explain(e)}")
         return EXIT_FATAL if classify(e) == "fatal" else EXIT_UNEXPECTED

@@ -21,6 +21,9 @@ def svc_error(status, code, message):
 def make_cloud(**overrides):
     settings = hunter.Settings(ssh_public_key=PUB).validate()
     cloud = hunter.Cloud(settings, "tenancy", "user", "ap-mumbai-1", mock.Mock(), mock.Mock(), mock.Mock(), mock.Mock())
+    serializer = oci.base_client.BaseClient.__new__(oci.base_client.BaseClient)
+    serializer.complex_type_mappings = vars(oci.core.models)
+    cloud.compute.base_client = serializer
     cloud.ads, cloud.image, cloud.subnet = ["AD-1"], NS(id="img", display_name="Ubuntu"), NS(id="sn", display_name="public")
     for key, value in overrides.items():
         setattr(cloud, key, value)
@@ -100,53 +103,155 @@ class SettingsTests(unittest.TestCase):
 
 
 class HuntTests(Quiet):
-    def test_retries_capacity_then_succeeds(self):
-        cloud = make_cloud()
-        cloud.compute.launch_instance.side_effect = [
-            svc_error(500, "InternalError", "Out of host capacity."),
-            svc_error(500, "InternalError", "Out of host capacity."),
-            NS(data=NS(id="ocid", display_name="a1-free")),
-        ]
-        instance, attempts = hunter.hunt(cloud, self.notes)
-        self.assertEqual((instance.id, attempts), ("ocid", 3))
+    def setUp(self):
+        super().setUp()
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.cloud = make_cloud(ads=["AD-1", "AD-2"])
+        self.cloud.find_instance = mock.Mock(return_value=None)
+        self.journal = hunter.LaunchJournal(self.cloud, Path(temporary.name) / "launch-state.json")
+        self.instance = NS(id="instance", shape=hunter.SHAPE, lifecycle_state="PROVISIONING", display_name="a1-free")
+        self.launch = self.cloud.compute.launch_instance
 
-    def test_rate_limit_backs_off(self):
-        cloud = make_cloud()
-        cloud.compute.launch_instance.side_effect = [
-            svc_error(429, "TooManyRequests", "slow"),
-            NS(data=NS(id="ocid", display_name="x")),
+    def test_rotates_domains_and_tokens_after_explicit_capacity_rejection(self):
+        self.launch.side_effect = [
+            svc_error(500, "InternalError", "Out of host capacity."),
+            svc_error(500, "InternalError", "Out of host capacity."),
+            NS(data=self.instance),
         ]
+        record = hunter.hunt(self.cloud, self.notes, self.journal)
+        self.assertEqual(record["instance_id"], self.instance.id)
+        requests = [call.args[0]["availabilityDomain"] for call in self.launch.call_args_list]
+        tokens = {call.kwargs["opc_retry_token"] for call in self.launch.call_args_list}
+        self.assertEqual(requests, ["AD-1", "AD-2", "AD-1"])
+        self.assertEqual(len(tokens), 3)
+
+    def test_rate_limit_backs_off_with_the_same_request(self):
+        self.launch.side_effect = [svc_error(429, "TooManyRequests", "slow"), NS(data=self.instance)]
         waits = []
         with mock.patch.object(hunter, "sleep", waits.append):
-            hunter.hunt(cloud, self.notes)
-        self.assertGreaterEqual(waits[0], 60)  # doubled from 30
+            hunter.hunt(self.cloud, self.notes, self.journal)
+        self.assertGreaterEqual(waits[0], 60)
+        first, second = self.launch.call_args_list
+        self.assertEqual(first.args, second.args)
+        self.assertEqual(first.kwargs["opc_retry_token"], second.kwargs["opc_retry_token"])
 
-    def test_limit_exceeded_stops(self):
-        cloud = make_cloud()
-        cloud.compute.launch_instance.side_effect = svc_error(400, "LimitExceeded", "limit")
+    def test_definitive_limit_error_clears_rejected_request(self):
+        self.launch.side_effect = svc_error(400, "LimitExceeded", "limit")
         with self.assertRaises(hunter.Fatal):
-            hunter.hunt(cloud, self.notes)
-        self.assertEqual(cloud.compute.launch_instance.call_count, 1)
+            hunter.hunt(self.cloud, self.notes, self.journal)
+        self.assertEqual(self.launch.call_count, 1)
+        self.assertIsNone(self.journal.read())
 
-    def test_timeout_does_not_double_create(self):
-        """A timed-out launch may have succeeded; we must find it instead of launching again."""
-        cloud = make_cloud()
-        cloud.compute.launch_instance.side_effect = oci.exceptions.RequestException("timeout")
-        created = NS(id="ocid", shape=hunter.SHAPE, lifecycle_state="PROVISIONING", display_name="a1-free")
-        cloud.compute.list_instances.return_value = NS(data=[created], has_next_page=False, next_page=None)
-        with mock.patch("oci.pagination.list_call_get_all_results", return_value=NS(data=[created])):
-            instance, _ = hunter.hunt(cloud, self.notes)
-        self.assertIs(instance, created)
-        self.assertEqual(cloud.compute.launch_instance.call_count, 1)
+    def test_timeout_then_empty_lookup_replays_the_exact_request(self):
+        self.launch.side_effect = [oci.exceptions.RequestException("timeout"), NS(data=self.instance)]
+        hunter.hunt(self.cloud, self.notes, self.journal)
+        self.assertEqual(self.launch.call_count, 2)
+        first, second = self.launch.call_args_list
+        self.assertEqual(first.args, second.args)
+        self.assertEqual(first.kwargs["opc_retry_token"], second.kwargs["opc_retry_token"])
 
-    def test_never_uses_sdk_retries_for_launch(self):
+    def test_reconciles_instance_tag_after_a_timeout(self):
+        pending = self.journal.begin("AD-1")
+        self.instance.freeform_tags = {hunter.REQUEST_TAG: pending["token"]}
+        self.cloud.find_instance.side_effect = [None, self.instance]
+        self.launch.side_effect = oci.exceptions.RequestException("timeout")
+        record = hunter.hunt(self.cloud, self.notes, self.journal, pending)
+        self.assertEqual(record["instance_id"], self.instance.id)
+        self.assertEqual(self.launch.call_count, 1)
+
+    def test_restart_replays_persisted_payload_without_reselecting_image_or_domain(self):
+        self.launch.side_effect = [KeyboardInterrupt, NS(data=self.instance)]
+        with self.assertRaises(KeyboardInterrupt):
+            hunter.hunt(self.cloud, self.notes, self.journal)
+        pending = self.journal.read()
+        self.cloud.ads = []
+        self.cloud.image = NS(id="new-image")
+        with mock.patch.object(self.cloud, "prepare") as preflight:
+            hunter.hunt(self.cloud, self.notes, self.journal, pending)
+        first, second = self.launch.call_args_list
+        self.assertEqual(first.args, second.args)
+        self.assertEqual(first.kwargs["opc_retry_token"], second.kwargs["opc_retry_token"])
+        preflight.assert_not_called()
+        self.assertEqual(self.journal.read()["instance_id"], self.instance.id)
+
+    def test_expired_token_stops_without_another_post(self):
+        pending = self.journal.begin("AD-1")
+        with mock.patch.object(hunter.time, "time", return_value=pending["created"] + hunter.RETRY_TOKEN_MAX_AGE):
+            with self.assertRaisesRegex(hunter.Fatal, "too old"):
+                hunter.hunt(self.cloud, self.notes, self.journal, pending)
+        self.launch.assert_not_called()
+        self.assertEqual(self.journal.read(), pending)
+
+    def test_invalidated_token_preserves_state_and_stops(self):
+        pending = self.journal.begin("AD-1")
+        self.launch.side_effect = svc_error(409, "InvalidatedRetryToken", "expired")
+        with self.assertRaisesRegex(hunter.Fatal, "invalidated"):
+            hunter.hunt(self.cloud, self.notes, self.journal, pending)
+        self.assertEqual(self.journal.read(), pending)
+        self.assertEqual(self.launch.call_count, 1)
+
+    def test_changed_settings_require_resolution_before_replay(self):
+        pending = self.journal.begin("AD-1")
+        self.cloud.s.os_version = "22.04"
+        with self.assertRaisesRegex(hunter.Fatal, "settings changed"):
+            hunter.hunt(self.cloud, self.notes, self.journal, pending)
+        self.launch.assert_not_called()
+
+    def test_untagged_name_collision_cannot_be_adopted_as_the_pending_launch(self):
+        pending = self.journal.begin("AD-1")
+        self.instance.freeform_tags = {}
+        self.cloud.find_instance.return_value = self.instance
+        with self.assertRaisesRegex(hunter.Fatal, "does not match"):
+            hunter.hunt(self.cloud, self.notes, self.journal, pending)
+        self.launch.assert_not_called()
+
+    def test_launch_uses_oci_wire_format_and_disables_sdk_retries(self):
+        pending = self.journal.begin("AD-1")
+        self.launch.return_value = NS(data=self.instance)
+        self.cloud.launch(pending["request"], pending["token"])
+        self.assertIsInstance(self.launch.call_args.kwargs["retry_strategy"], oci.retry.NoneRetryStrategy)
+        self.assertEqual(self.launch.call_args.kwargs["opc_retry_token"], pending["token"])
+        details = self.launch.call_args.args[0]
+        self.assertTrue(details["createVnicDetails"]["assignPublicIp"])
+        self.assertEqual(details["shapeConfig"], {"ocpus": 2, "memoryInGBs": 12})
+        self.assertEqual(details["freeformTags"], {hunter.REQUEST_TAG: pending["token"]})
+
+
+class ProvisioningTests(Quiet):
+    def test_waits_for_running_and_an_ip_then_reports_ssh_once(self):
         cloud = make_cloud()
-        cloud.compute.launch_instance.return_value = NS(data=NS(id="x"))
-        cloud.launch("AD-1")
-        self.assertIsInstance(cloud.compute.launch_instance.call_args.kwargs["retry_strategy"], oci.retry.NoneRetryStrategy)
-        details = cloud.compute.launch_instance.call_args.args[0]
-        self.assertTrue(details.create_vnic_details.assign_public_ip)
-        self.assertEqual(details.shape_config.ocpus, 2)
+        launching = NS(id="instance", lifecycle_state="PROVISIONING", display_name="a1-free", image_id="ubuntu")
+        ready = NS(**vars(launching))
+        ready.lifecycle_state = "RUNNING"
+        cloud.compute.get_instance.side_effect = [NS(data=launching), NS(data=ready), NS(data=ready), NS(data=ready)]
+        cloud.compute.get_image.return_value = NS(data=NS(operating_system="Canonical Ubuntu"))
+        cloud.public_ip = mock.Mock(side_effect=[None, "203.0.113.7", "203.0.113.7"])
+        with tempfile.TemporaryDirectory() as folder:
+            result = Path(folder) / "RESULT.txt"
+            with mock.patch.object(hunter, "RESULT_FILE", result):
+                hunter.finish(cloud, self.notes, launching.id, {})
+                hunter.finish(cloud, self.notes, launching.id, {})
+            self.assertIn("ssh ubuntu@203.0.113.7", result.read_text())
+        self.assertEqual(cloud.compute.get_instance.call_count, 4)
+        self.notes.send.assert_called_once()
+
+    def test_stopped_instance_requires_attention_instead_of_reprovisioning(self):
+        cloud = make_cloud()
+        cloud.compute.get_instance.return_value = NS(data=NS(lifecycle_state="STOPPED"))
+        with self.assertRaisesRegex(hunter.Fatal, "STOPPED"):
+            hunter.finish(cloud, self.notes, "instance", {})
+        cloud.compute.launch_instance.assert_not_called()
+
+    def test_local_lock_releases_and_rejects_concurrent_holder(self):
+        with tempfile.TemporaryDirectory() as folder:
+            local = Path(folder)
+            with mock.patch.object(hunter, "LOCAL", local), mock.patch.object(hunter, "LOCK_FILE", local / "lock"):
+                with hunter.acquire_lock():
+                    with self.assertRaisesRegex(hunter.Fatal, "Cannot lock"):
+                        hunter.acquire_lock()
+                with hunter.acquire_lock():
+                    pass
 
 
 class PrepareTests(Quiet):
@@ -301,6 +406,7 @@ class CredentialTests(unittest.TestCase):
             with (
                 mock.patch.object(hunter, "SETTINGS_FILE", path),
                 mock.patch.object(hunter, "LOCAL", directory),
+                mock.patch.object(hunter, "LOCK_FILE", directory / "lock"),
                 mock.patch.object(hunter.sys.stdin, "isatty", return_value=True),
                 mock.patch.object(hunter, "setup_credentials", return_value=directory / "oci_config.pending"),
                 mock.patch.object(hunter, "ask", return_value="a1-free"),
